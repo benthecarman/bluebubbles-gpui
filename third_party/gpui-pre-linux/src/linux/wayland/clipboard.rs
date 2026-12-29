@@ -182,8 +182,45 @@ impl Clipboard {
         self.self_mime.clone()
     }
 
-    pub fn send(&self, _mime_type: String, fd: OwnedFd) {
-        if let Some(text) = self.contents.as_ref().and_then(|contents| contents.text()) {
+    pub fn offered_mime_types(&self) -> Vec<String> {
+        let mut mime_types = Vec::new();
+        if let Some(contents) = &self.contents {
+            for entry in contents.entries() {
+                match entry {
+                    ClipboardEntry::Image(image) => {
+                        let mime = image.format.mime_type().to_string();
+                        if !mime_types.contains(&mime) {
+                            mime_types.push(mime);
+                        }
+                    }
+                    ClipboardEntry::String(_) => {
+                        for mime in TEXT_MIME_TYPES {
+                            let mime = mime.to_string();
+                            if !mime_types.contains(&mime) {
+                                mime_types.push(mime);
+                            }
+                        }
+                    }
+                    ClipboardEntry::ExternalPaths(_) => {}
+                }
+            }
+        }
+        mime_types.push(self.self_mime());
+        mime_types
+    }
+
+    pub fn send(&self, mime_type: String, fd: OwnedFd) {
+        let Some(contents) = self.contents.as_ref() else {
+            return;
+        };
+        if let Some(image) = contents.entries().iter().find_map(|entry| match entry {
+            ClipboardEntry::Image(image) if image.format.mime_type() == mime_type => Some(image),
+            _ => None,
+        }) {
+            self.send_bytes(fd, image.bytes.clone());
+            return;
+        }
+        if let Some(text) = contents.text() {
             self.send_bytes(fd, text.as_bytes().to_owned());
         }
     }
@@ -208,11 +245,12 @@ impl Clipboard {
             return self.contents.clone();
         }
 
-        // Copied files also offer their paths as text; files come first.
+        // Copied files and images also often offer their path or URL as text;
+        // read files and images before plain text.
         let item = offer
             .read_files(&self.connection)
-            .or_else(|| offer.read_text(&self.connection))
-            .or_else(|| offer.read_image(&self.connection))?;
+            .or_else(|| offer.read_image(&self.connection))
+            .or_else(|| offer.read_text(&self.connection))?;
 
         self.cached_read = Some(item.clone());
         Some(item)
@@ -228,11 +266,12 @@ impl Clipboard {
             return self.primary_contents.clone();
         }
 
-        // Copied files also offer their paths as text; files come first.
+        // Copied files and images also often offer their path or URL as text;
+        // read files and images before plain text.
         let item = offer
             .read_files(&self.connection)
-            .or_else(|| offer.read_text(&self.connection))
-            .or_else(|| offer.read_image(&self.connection))?;
+            .or_else(|| offer.read_image(&self.connection))
+            .or_else(|| offer.read_text(&self.connection))?;
 
         self.cached_primary_read = Some(item.clone());
         Some(item)

@@ -6,6 +6,7 @@
 
 #[cfg(target_os = "linux")]
 mod badge;
+mod clipboard;
 mod config;
 mod credentials;
 mod emoji;

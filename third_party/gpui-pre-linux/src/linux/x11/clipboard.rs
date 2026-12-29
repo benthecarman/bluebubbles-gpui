@@ -47,7 +47,7 @@ use x11rb::{
     wrapper::ConnectionExt as _,
 };
 
-use gpui::{ClipboardItem, Image, ImageFormat, hash};
+use gpui::{ClipboardEntry, ClipboardItem, Image, ImageFormat, hash};
 use strum::IntoEnumIterator;
 
 type Result<T, E = Error> = std::result::Result<T, E>;
@@ -1008,6 +1008,39 @@ impl Clipboard {
         }
     }
 
+    pub(crate) fn set_item(
+        &self,
+        item: &ClipboardItem,
+        selection: ClipboardKind,
+        wait: WaitConfig,
+    ) -> Result<()> {
+        let mut data = Vec::new();
+        for entry in item.entries() {
+            match entry {
+                ClipboardEntry::Image(image) => {
+                    data.push(ClipboardData {
+                        bytes: image.bytes.clone(),
+                        format: self.image_format_atom(image.format),
+                    });
+                }
+                ClipboardEntry::String(s) => {
+                    data.push(ClipboardData {
+                        bytes: s.text().as_bytes().to_vec(),
+                        format: self.inner.atoms.UTF8_STRING,
+                    });
+                }
+                ClipboardEntry::ExternalPaths(_) => {}
+            }
+        }
+        if data.is_empty() {
+            data.push(ClipboardData {
+                bytes: Vec::new(),
+                format: self.inner.atoms.UTF8_STRING,
+            });
+        }
+        self.inner.write(data, selection, wait)
+    }
+
     #[allow(unused)]
     pub(crate) fn set_image(
         &self,
@@ -1018,7 +1051,7 @@ impl Clipboard {
         let format = self.image_format_atom(image.format);
         let data = vec![ClipboardData {
             bytes: image.bytes,
-            format: self.inner.atoms.PNG__MIME,
+            format,
         }];
         self.inner.write(data, selection, wait)
     }

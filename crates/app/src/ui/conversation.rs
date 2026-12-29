@@ -86,6 +86,8 @@ pub struct Conversation {
     requested: HashSet<String>,
     /// Files clicked before they were downloaded; they open on arrival.
     opening: Rc<HashSet<String>>,
+    /// Photos copied before they were downloaded; they copy on arrival.
+    copying: HashSet<String>,
     /// The details popover under the header is open.
     details: bool,
     details_focus: FocusHandle,
@@ -176,6 +178,7 @@ impl Conversation {
             decoding: HashSet::new(),
             requested: HashSet::new(),
             opening: Rc::default(),
+            copying: HashSet::new(),
             details: false,
             details_focus: cx.focus_handle(),
             copied: None,
@@ -326,6 +329,7 @@ impl Conversation {
         let transcript = self.transcript.clone();
         let mut wanted = Vec::new();
         let mut decode = Vec::new();
+        let mut copy_paths = Vec::new();
         for item in &transcript.items {
             let Item::Bubble(b) = item else {
                 continue;
@@ -360,17 +364,23 @@ impl Conversation {
                 }
             }
             for m in &b.media {
-                if let Some(path) = on_disk(&m.attachment)
-                    && self.opening.contains(&m.attachment.guid)
-                {
-                    Rc::make_mut(&mut self.opening).remove(&m.attachment.guid);
-                    cx.open_with_system(&path);
+                if let Some(path) = on_disk(&m.attachment) {
+                    if self.opening.contains(&m.attachment.guid) {
+                        Rc::make_mut(&mut self.opening).remove(&m.attachment.guid);
+                        cx.open_with_system(&path);
+                    }
+                    if self.copying.remove(&m.attachment.guid) {
+                        copy_paths.push(path);
+                    }
                 }
             }
         }
         engine.download_all(wanted);
         for (guid, path, video) in decode.into_iter().rev() {
             self.decode(guid, path, video, cx);
+        }
+        for path in copy_paths {
+            self.copy_image_file(path, cx);
         }
     }
 
@@ -410,6 +420,30 @@ impl Conversation {
         self.requested.insert(a.guid.clone());
         self.session.read(cx).engine.download(&a.guid);
         cx.notify();
+    }
+
+    /// Copies a photo's actual image pixels to the system clipboard,
+    /// downloading it first if needed.
+    fn copy_image(&mut self, a: &AttachmentRow, cx: &mut Context<Self>) {
+        if let Some(path) = on_disk(a) {
+            self.copy_image_file(path, cx);
+            return;
+        }
+        self.copying.insert(a.guid.clone());
+        self.requested.insert(a.guid.clone());
+        self.session.read(cx).engine.download(&a.guid);
+        cx.notify();
+    }
+
+    fn copy_image_file(&self, path: PathBuf, cx: &mut Context<Self>) {
+        let task = cx.background_spawn(async move { crate::clipboard::prepare_image(&path) });
+        cx.spawn(async move |_, cx| match task.await {
+            Ok(prepared) => {
+                cx.update(|cx| crate::clipboard::write_image(prepared, cx));
+            }
+            Err(e) => tracing::warn!("copying photo to clipboard: {e}"),
+        })
+        .detach();
     }
 
     /// Updates the list's rows in place, so older history arriving above
@@ -874,7 +908,8 @@ fn bubble(b: &Item_, rcx: &RenderCx, bottom: Pixels, cx: &mut App) -> AnyElement
     let mut content = stack();
     for m in &b.media {
         let view = media_view(m, rcx, cx);
-        content = content.child(part(view, m.part, &m.reactions, None, b, rcx, cx));
+        let copy = (m.kind == MediaKind::Image).then(|| CopyTarget::Image(m.attachment.clone()));
+        content = content.child(part(view, m.part, &m.reactions, copy, b, rcx, cx));
     }
     let mut body = stack();
     if let Some(link) = &b.link {
@@ -918,7 +953,7 @@ fn bubble(b: &Item_, rcx: &RenderCx, bottom: Pixels, cx: &mut App) -> AnyElement
     }
 
     if b.text.is_some() || b.link.is_some() || b.app.is_some() {
-        let copy = b.text.clone();
+        let copy = b.text.clone().map(CopyTarget::Text);
         content = content.child(part(body, b.part, &b.reactions, copy, b, rcx, cx));
     }
 
@@ -1029,6 +1064,12 @@ fn bubble(b: &Item_, rcx: &RenderCx, bottom: Pixels, cx: &mut App) -> AnyElement
         .into_any_element()
 }
 
+#[derive(Clone)]
+enum CopyTarget {
+    Text(String),
+    Image(AttachmentRow),
+}
+
 /// One part of a message (a photo, a file, or the text) with its tapback
 /// badge on its top corner, as Messages draws them, and its right-click
 /// menu.
@@ -1036,7 +1077,7 @@ fn part(
     view: impl IntoElement,
     part: i64,
     reactions: &[Reaction],
-    copy: Option<String>,
+    copy: Option<CopyTarget>,
     b: &Item_,
     rcx: &RenderCx,
     cx: &App,
@@ -1062,7 +1103,7 @@ fn with_menu(
     content: Stateful<Div>,
     part: i64,
     reactions: &[Reaction],
-    text: Option<String>,
+    copy: Option<CopyTarget>,
     b: &Item_,
     rcx: &RenderCx,
 ) -> AnyElement {
@@ -1078,11 +1119,12 @@ fn with_menu(
         .is_none()
         .then(|| b.row.temp_guid.clone())
         .flatten();
-    if !actionable && !failed && text.is_none() {
+    if !actionable && !failed && copy.is_none() {
         return content.into_any_element();
     }
     let id = b.row.id;
     let session = rcx.session.clone();
+    let this = rcx.this.clone();
     let composer = rcx.composer.clone();
     let chat_guid = rcx.chat_guid.clone();
     let guid = b.row.guid.clone();
@@ -1158,20 +1200,32 @@ fn with_menu(
                             },
                         ));
             }
-            if let Some(text) = text.clone() {
-                if actionable || failed {
-                    menu = menu.separator();
+            match copy.clone() {
+                Some(CopyTarget::Text(text)) => {
+                    if actionable || failed {
+                        menu = menu.separator();
+                    }
+                    // The selected part of this message, or all of it.
+                    let selected = selected.trim();
+                    let copy = if !selected.is_empty() && text.contains(selected) {
+                        selected.to_owned()
+                    } else {
+                        text.clone()
+                    };
+                    menu = menu.item(PopupMenuItem::new("Copy").on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
+                    }));
                 }
-                // The selected part of this message, or all of it.
-                let selected = selected.trim();
-                let copy = if !selected.is_empty() && text.contains(selected) {
-                    selected.to_owned()
-                } else {
-                    text.clone()
-                };
-                menu = menu.item(PopupMenuItem::new("Copy").on_click(move |_, _, cx| {
-                    cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
-                }));
+                Some(CopyTarget::Image(attachment)) => {
+                    if actionable || failed {
+                        menu = menu.separator();
+                    }
+                    let this = this.clone();
+                    menu = menu.item(PopupMenuItem::new("Copy Image").on_click(move |_, _, cx| {
+                        let _ = this.update(cx, |this, cx| this.copy_image(&attachment, cx));
+                    }));
+                }
+                None => {}
             }
             menu
         })

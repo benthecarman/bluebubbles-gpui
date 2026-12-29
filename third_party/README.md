@@ -24,6 +24,9 @@ Patches:
 - Pasting files: a `text/uri-list` clipboard offer of local files reads as
   `ClipboardEntry::ExternalPaths`, followed by the paths as text, on Wayland
   and X11. Other URI lists still read as text.
+- Copying and pasting images: `write_to_clipboard` offers and serves
+  `ClipboardEntry::Image` MIME types on Wayland and X11 instead of only text,
+  and Wayland reads image offers before plain text (matching X11).
 
 Run its tests on their own, since it isn't a workspace member:
 

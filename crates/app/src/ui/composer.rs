@@ -482,6 +482,9 @@ impl Composer {
             }
         }
         if paths.is_empty() {
+            paths.extend(crate::clipboard::pasted_files());
+        }
+        if paths.is_empty() {
             return false;
         }
         self.stage(paths, cx);
