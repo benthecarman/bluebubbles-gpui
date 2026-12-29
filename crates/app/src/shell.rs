@@ -11,7 +11,7 @@ use futures::StreamExt;
 use futures::channel::mpsc::{UnboundedReceiver, unbounded};
 use gpui_kit::*;
 
-actions!(bluebubbles, [Quit, OpenSettings]);
+actions!(bluebubbles, [Quit, OpenSettings, OpenFindMy]);
 
 pub struct Shell {
     window: Option<(AnyWindowHandle, WeakEntity<Workspace>)>,

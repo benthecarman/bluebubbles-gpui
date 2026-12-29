@@ -6,12 +6,16 @@
 
 use crate::address::Region;
 use crate::downloads::{self, Downloads};
+use crate::findmy::FindMyState;
 use crate::names::Names;
 use crate::now_ms;
 use crate::outbox::{self, Job, Outbound, Outcome};
 use crate::sync::{self, HISTORY_PAGE, Sync};
 use crate::tapback::Tapback;
-use bb_api::{ApiError, Chat, Client, Message, ServerConfig, ServerInfo, socket_password};
+use bb_api::{
+    ApiError, Chat, Client, FindMyDevice, FindMyFriend, Message, ServerConfig, ServerInfo,
+    socket_password,
+};
 use bb_socket::{Backoff, Socket, SocketConfig, SocketError, SocketEvent};
 use bb_store::{
     Batch, Changes, MessageRow, OUTBOX_FAILED, OUTBOX_IN_FLIGHT, OUTBOX_QUEUED, OutgoingAttachment,
@@ -182,6 +186,8 @@ pub enum EngineEvent {
     HistoryFailed {
         chat_id: i64,
     },
+    /// Find My friend or device locations changed.
+    FindMy(Arc<FindMyState>),
     /// The server announced a new address.
     ServerMoved {
         url: String,
@@ -227,6 +233,9 @@ enum Command {
     },
     LoadOlder(i64),
     Download(Vec<String>),
+    LoadFindMy,
+    RefreshFindMyFriends,
+    RefreshFindMyDevices,
     View {
         chat_id: Option<i64>,
         focused: bool,
@@ -257,6 +266,12 @@ pub(crate) enum Internal {
     Downloaded {
         guid: String,
         result: Result<PathBuf, String>,
+    },
+    FindMyFriends {
+        result: Result<Vec<FindMyFriend>, ApiError>,
+    },
+    FindMyDevices {
+        result: Result<Option<Vec<FindMyDevice>>, ApiError>,
     },
 }
 
@@ -329,6 +344,8 @@ impl Engine {
             loading_history: HashSet::new(),
             attachments_dir: config.attachments_dir,
             downloads: Downloads::default(),
+            findmy: FindMyState::default(),
+            findmy_friends_fetched: false,
         };
         core.restore_outbox()?;
         tokio::spawn(core.run(command_rx, socket_events, internal_rx));
@@ -443,6 +460,21 @@ impl Engine {
         }
     }
 
+    /// Fetches cached Find My friends & devices from the server.
+    pub fn load_findmy(&self) {
+        self.command(Command::LoadFindMy);
+    }
+
+    /// Asks the Mac to refresh Find My Friends locations.
+    pub fn refresh_findmy_friends(&self) {
+        self.command(Command::RefreshFindMyFriends);
+    }
+
+    /// Asks the Mac to refresh Find My Devices locations.
+    pub fn refresh_findmy_devices(&self) {
+        self.command(Command::RefreshFindMyDevices);
+    }
+
     /// What the user is looking at: incoming messages there are marked
     /// read and don't notify while the window is focused.
     pub fn view(&self, chat_id: Option<i64>, focused: bool) {
@@ -506,6 +538,8 @@ struct Core {
     loading_history: HashSet<i64>,
     attachments_dir: PathBuf,
     downloads: Downloads,
+    findmy: FindMyState,
+    findmy_friends_fetched: bool,
 }
 
 impl Core {
@@ -595,6 +629,9 @@ impl Core {
             Command::Composing { chat_guid, active } => self.composing(chat_guid, active),
             Command::LoadOlder(chat_id) => self.load_older(chat_id),
             Command::Download(guids) => self.download(guids),
+            Command::LoadFindMy => self.load_findmy(),
+            Command::RefreshFindMyFriends => self.refresh_findmy_friends(),
+            Command::RefreshFindMyDevices => self.refresh_findmy_devices(),
             Command::View { chat_id, focused } => {
                 let was_focused = self.focused;
                 self.viewing = chat_id;
@@ -1149,6 +1186,68 @@ impl Core {
         });
     }
 
+    // Find My.
+
+    fn emit_findmy(&self) {
+        self.emit(EngineEvent::FindMy(Arc::new(self.findmy.clone())));
+    }
+
+    fn load_findmy(&mut self) {
+        if self.private_api() && !self.findmy.refreshing_friends {
+            self.fetch_findmy_friends(false);
+        }
+        if !self.findmy.refreshing_devices {
+            self.fetch_findmy_devices(false);
+        }
+    }
+
+    fn refresh_findmy_friends(&mut self) {
+        if !self.private_api() || self.findmy.refreshing_friends {
+            return;
+        }
+        self.fetch_findmy_friends(true);
+    }
+
+    fn refresh_findmy_devices(&mut self) {
+        if self.findmy.refreshing_devices {
+            return;
+        }
+        self.fetch_findmy_devices(true);
+    }
+
+    fn fetch_findmy_friends(&mut self, refresh: bool) {
+        self.findmy_friends_fetched = true;
+        self.findmy.refreshing_friends = true;
+        self.findmy.friends_error = None;
+        self.emit_findmy();
+        let api = self.api.clone();
+        let tx = self.internal.clone();
+        tokio::spawn(async move {
+            let result = if refresh {
+                api.refresh_findmy_friends().await
+            } else {
+                api.findmy_friends().await
+            };
+            let _ = tx.send(Internal::FindMyFriends { result });
+        });
+    }
+
+    fn fetch_findmy_devices(&mut self, refresh: bool) {
+        self.findmy.refreshing_devices = true;
+        self.findmy.devices_error = None;
+        self.emit_findmy();
+        let api = self.api.clone();
+        let tx = self.internal.clone();
+        tokio::spawn(async move {
+            let result = if refresh {
+                api.refresh_findmy_devices().await
+            } else {
+                api.findmy_devices().await
+            };
+            let _ = tx.send(Internal::FindMyDevices { result });
+        });
+    }
+
     // Outbox.
 
     fn restore_outbox(&mut self) -> Result<(), EngineError> {
@@ -1414,6 +1513,20 @@ impl Core {
                     self.after_apply(changes, i64::MAX);
                 }
             }
+            "new-findmy-location" => {
+                let items: Vec<FindMyFriend> = if data.is_array() {
+                    serde_json::from_value(data).unwrap_or_default()
+                } else {
+                    serde_json::from_value::<FindMyFriend>(data)
+                        .ok()
+                        .into_iter()
+                        .collect()
+                };
+                if !items.is_empty() && self.findmy.merge_friends(items, self.region) {
+                    self.findmy.friends_loaded = true;
+                    self.emit_findmy();
+                }
+            }
             "new-server" => {
                 let url = data
                     .as_str()
@@ -1487,6 +1600,9 @@ impl Core {
                 };
                 self.info = Some(info);
                 self.set_status(|s| s.features = features);
+                if self.status.features.private_api && !self.findmy_friends_fetched {
+                    self.fetch_findmy_friends(false);
+                }
                 if !had_private && self.status.features.private_api && self.status.synced {
                     self.request_sync();
                 }
@@ -1509,6 +1625,36 @@ impl Core {
                 }
             }
             Internal::Downloaded { guid, result } => self.on_downloaded(guid, result),
+            Internal::FindMyFriends { result } => {
+                self.findmy.refreshing_friends = false;
+                match result {
+                    Ok(friends) => {
+                        self.findmy.friends_loaded = true;
+                        self.findmy.friends_error = None;
+                        self.findmy.merge_friends(friends, self.region);
+                    }
+                    Err(e) => {
+                        tracing::debug!("findmy friends: {e}");
+                        self.findmy.friends_error = Some(e.to_string());
+                    }
+                }
+                self.emit_findmy();
+            }
+            Internal::FindMyDevices { result } => {
+                self.findmy.refreshing_devices = false;
+                match result {
+                    Ok(devices) => {
+                        self.findmy.devices_loaded = true;
+                        self.findmy.devices_error = None;
+                        self.findmy.devices = devices;
+                    }
+                    Err(e) => {
+                        tracing::debug!("findmy devices: {e}");
+                        self.findmy.devices_error = Some(e.to_string());
+                    }
+                }
+                self.emit_findmy();
+            }
             Internal::History {
                 chat_id,
                 chat_guid,

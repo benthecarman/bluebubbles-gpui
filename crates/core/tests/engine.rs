@@ -1008,3 +1008,74 @@ async fn unprefetched_chat_fetches_full_first_page_when_opened() {
     assert_eq!(loaded.len(), 3);
     assert!(store.chat(oldest_chat.id).unwrap().unwrap().history_done);
 }
+
+#[tokio::test]
+async fn findmy_loads_friends_devices_and_live_updates() {
+    let server = MockServer::start(PASSWORD).await;
+    server.set_findmy_friends(vec![bb_api::FindMyFriend {
+        handle: Some(demo::ALEX.into()),
+        coordinates: vec![30.2672, -97.7431],
+        short_address: Some("Austin, TX".into()),
+        status: Some("legacy".into()),
+        last_updated: Some(1_700_000_000_000),
+        ..Default::default()
+    }]);
+    server.set_findmy_devices(Some(vec![bb_api::FindMyDevice {
+        id: Some("mac-1".into()),
+        name: Some("Mac Mini".into()),
+        battery_level: Some(1.0),
+        location: Some(bb_api::FindMyLocation {
+            latitude: Some(30.2672),
+            longitude: Some(-97.7431),
+            time_stamp: Some(1_700_000_000_000),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }]));
+
+    let (engine, mut events, _store) = synced(&server).await;
+    // Wait for initial friends fetch or explicitly load both.
+    engine.load_findmy();
+    let event = wait_event(&mut events, |e| {
+        matches!(e, EngineEvent::FindMy(s) if s.friends_loaded && s.devices_loaded)
+    })
+    .await;
+    let EngineEvent::FindMy(state) = event else {
+        unreachable!();
+    };
+    let alex = state.friend_for(demo::ALEX, Region::new("US")).unwrap();
+    assert_eq!(alex.display_location().as_deref(), Some("Austin, TX"));
+    assert!(!alex.is_live());
+    assert_eq!(state.devices.as_ref().unwrap().len(), 1);
+    assert_eq!(state.devices.as_ref().unwrap()[0].display_name(), "Mac Mini");
+
+    // Live socket update upgrades Alex to live location.
+    server.emit_findmy_location(bb_api::FindMyFriend {
+        handle: Some(demo::ALEX.into()),
+        coordinates: vec![30.2700, -97.7500],
+        short_address: Some("Downtown Austin".into()),
+        status: Some("live".into()),
+        last_updated: Some(1_700_000_060_000),
+        ..Default::default()
+    });
+    let live = wait_event(&mut events, |e| {
+        matches!(
+            e,
+            EngineEvent::FindMy(s)
+                if s.friend_for(demo::ALEX, Region::new("US"))
+                    .is_some_and(|f| f.is_live())
+        )
+    })
+    .await;
+    let EngineEvent::FindMy(state) = live else {
+        unreachable!();
+    };
+    assert_eq!(
+        state
+            .friend_for(demo::ALEX, Region::new("US"))
+            .unwrap()
+            .display_location()
+            .as_deref(),
+        Some("Downtown Austin")
+    );
+}

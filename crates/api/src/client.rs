@@ -1,4 +1,7 @@
-use crate::models::{Attachment, Chat, Contact, Envelope, Message, ServerInfo, SharedCard};
+use crate::models::{
+    Attachment, Chat, Contact, Envelope, FindMyDevice, FindMyFriend, Message, ServerInfo,
+    SharedCard,
+};
 use reqwest::{Method, StatusCode, multipart};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -705,6 +708,55 @@ impl Client {
             .await?
             .data
             .unwrap_or_default())
+    }
+
+    /// Cached Find My Friends locations from the Mac (Private API only).
+    pub async fn findmy_friends(&self) -> Result<Vec<FindMyFriend>, ApiError> {
+        Ok(self
+            .call::<Vec<FindMyFriend>>(Method::GET, "icloud/findmy/friends", &[], None)
+            .await?
+            .data
+            .unwrap_or_default())
+    }
+
+    /// Asks the Mac to refresh Find My Friends locations; fresh updates may
+    /// also stream in over the socket as `new-findmy-location` events.
+    pub async fn refresh_findmy_friends(&self) -> Result<Vec<FindMyFriend>, ApiError> {
+        Ok(self
+            .call_within::<Vec<FindMyFriend>>(
+                Method::POST,
+                "icloud/findmy/friends/refresh",
+                &[],
+                None,
+                Duration::from_secs(45).max(self.timeout),
+            )
+            .await?
+            .data
+            .unwrap_or_default())
+    }
+
+    /// Find My devices and items, or `None` when unavailable (e.g. macOS
+    /// Sequoia+, where Apple encrypted the local cache files).
+    pub async fn findmy_devices(&self) -> Result<Option<Vec<FindMyDevice>>, ApiError> {
+        Ok(self
+            .call::<Vec<FindMyDevice>>(Method::GET, "icloud/findmy/devices", &[], None)
+            .await?
+            .data)
+    }
+
+    /// Refreshes Find My devices on the Mac (opens Find My briefly via
+    /// AppleScript, so it takes ~25 s).
+    pub async fn refresh_findmy_devices(&self) -> Result<Option<Vec<FindMyDevice>>, ApiError> {
+        Ok(self
+            .call_within::<Vec<FindMyDevice>>(
+                Method::POST,
+                "icloud/findmy/devices/refresh",
+                &[],
+                None,
+                Duration::from_secs(60).max(self.timeout),
+            )
+            .await?
+            .data)
     }
 }
 

@@ -11,7 +11,7 @@ mod socket;
 
 pub use demo::seed_demo;
 
-use bb_api::{Attachment, Chat, Contact, Handle, Message, ServerInfo};
+use bb_api::{Attachment, Chat, Contact, FindMyDevice, FindMyFriend, Handle, Message, ServerInfo};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -77,6 +77,12 @@ pub(crate) struct State {
     pub shared_photos: HashMap<String, Vec<u8>>,
     /// Addresses asked for at `/icloud/contact`, in order.
     pub shared_asked: Vec<String>,
+    /// Find My Friends locations returned by `/icloud/findmy/friends`.
+    pub findmy_friends: Vec<FindMyFriend>,
+    /// Find My Devices returned by `/icloud/findmy/devices` (`None` on Sequoia+).
+    pub findmy_devices: Option<Vec<FindMyDevice>>,
+    /// Requests to `/icloud/contact` fail while set.
+    pub fail_shared_photos: bool,
     pub send: SendBehaviour,
     /// Every send is refused with this reason.
     pub refuse_sends: Option<String>,
@@ -144,6 +150,9 @@ impl MockServer {
                 fail_avatars: false,
                 shared_photos: HashMap::new(),
                 shared_asked: Vec::new(),
+                findmy_friends: Vec::new(),
+                findmy_devices: None,
+                fail_shared_photos: false,
                 send: SendBehaviour::default(),
                 refuse_sends: None,
                 requests: Vec::new(),
@@ -191,6 +200,24 @@ impl MockServer {
 
     pub fn set_send_behaviour(&self, behaviour: SendBehaviour) {
         self.shared.lock().send = behaviour;
+    }
+
+    pub fn set_findmy_friends(&self, friends: Vec<FindMyFriend>) {
+        self.shared.lock().findmy_friends = friends;
+    }
+
+    pub fn set_findmy_devices(&self, devices: Option<Vec<FindMyDevice>>) {
+        self.shared.lock().findmy_devices = devices;
+    }
+
+    pub fn emit_findmy_location(&self, friend: FindMyFriend) {
+        let value = serde_json::to_value(&friend).unwrap_or_default();
+        self.shared.lock().findmy_friends.push(friend);
+        self.shared.emit("new-findmy-location", value);
+    }
+
+    pub fn fail_shared_photos(&self, fail: bool) {
+        self.shared.lock().fail_shared_photos = fail;
     }
 
     /// `"METHOD /path"` of every authenticated request so far.

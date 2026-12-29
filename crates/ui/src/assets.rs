@@ -50,6 +50,7 @@ icons! {
     Waveform => "waveform",
     Document => "document",
     Photo => "photo",
+    Location => "location",
     Offline => "wifi-off",
     More => "ellipsis-circle",
 }

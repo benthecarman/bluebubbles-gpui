@@ -81,6 +81,7 @@ pub enum MediaKind {
     Image,
     Video,
     Audio,
+    Location,
     File,
 }
 
@@ -205,13 +206,18 @@ pub struct Context<'a, Tz: TimeZone> {
 pub fn media_kind(a: &AttachmentRow) -> MediaKind {
     let mime = a.mime_type.as_deref().unwrap_or_default();
     let uti = a.uti.as_deref().unwrap_or_default();
-    let ext = a
-        .transfer_name
-        .as_deref()
-        .and_then(|n| n.rsplit_once('.'))
-        .map(|(_, e)| e.to_ascii_lowercase())
+    let name = a.transfer_name.as_deref().unwrap_or_default();
+    let lower_name = name.to_ascii_lowercase();
+    let ext = lower_name
+        .rsplit_once('.')
+        .map(|(_, e)| e)
         .unwrap_or_default();
-    if mime.starts_with("image/")
+    if mime == "text/x-vlocation"
+        || uti == "public.vlocation"
+        || lower_name.ends_with(".loc.vcf")
+    {
+        MediaKind::Location
+    } else if mime.starts_with("image/")
         || matches!(
             uti,
             "public.jpeg"
@@ -224,19 +230,19 @@ pub fn media_kind(a: &AttachmentRow) -> MediaKind {
                 | "com.microsoft.bmp"
         )
         || matches!(
-            ext.as_str(),
+            ext,
             "jpg" | "jpeg" | "png" | "heic" | "heif" | "gif" | "webp" | "tif" | "tiff" | "bmp"
         )
     {
         MediaKind::Image
     } else if mime.starts_with("video/")
         || matches!(uti, "com.apple.quicktime-movie" | "public.mpeg-4")
-        || matches!(ext.as_str(), "mov" | "mp4" | "m4v")
+        || matches!(ext, "mov" | "mp4" | "m4v")
     {
         MediaKind::Video
     } else if mime.starts_with("audio/")
         || uti == "com.apple.coreaudio-format"
-        || matches!(ext.as_str(), "caf" | "mp3" | "m4a" | "wav" | "aac" | "amr")
+        || matches!(ext, "caf" | "mp3" | "m4a" | "wav" | "aac" | "amr")
     {
         MediaKind::Audio
     } else {

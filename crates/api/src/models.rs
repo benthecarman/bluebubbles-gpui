@@ -228,6 +228,254 @@ pub struct SharedCard {
     pub avatar: Option<String>,
 }
 
+/// One person's shared location from `GET /icloud/findmy/friends` or the
+/// `new-findmy-location` socket event.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FindMyFriend {
+    pub handle: Option<String>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub coordinates: Vec<f64>,
+    pub long_address: Option<String>,
+    pub short_address: Option<String>,
+    pub subtitle: Option<String>,
+    pub title: Option<String>,
+    #[serde(deserialize_with = "lenient_i64")]
+    pub last_updated: Option<i64>,
+    #[serde(deserialize_with = "lenient_bool_default")]
+    pub is_locating_in_progress: bool,
+    /// `"live"`, `"shallow"`, or `"legacy"`.
+    pub status: Option<String>,
+}
+
+impl FindMyFriend {
+    /// The phone number or email identifying this friend.
+    pub fn address(&self) -> Option<&str> {
+        self.handle
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| self.title.as_deref().filter(|s| !s.trim().is_empty()))
+    }
+
+    /// Valid `(latitude, longitude)`, ignoring `(0.0, 0.0)` placeholders.
+    pub fn lat_lng(&self) -> Option<(f64, f64)> {
+        if self.coordinates.len() < 2 {
+            return None;
+        }
+        let (lat, lng) = (self.coordinates[0], self.coordinates[1]);
+        if !lat.is_finite() || !lng.is_finite() || (lat == 0.0 && lng == 0.0) {
+            return None;
+        }
+        Some((lat, lng))
+    }
+
+    pub fn is_live(&self) -> bool {
+        self.status
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("live"))
+    }
+
+    /// Best available human-readable location label.
+    pub fn display_location(&self) -> Option<String> {
+        self.short_address
+            .as_deref()
+            .or(self.long_address.as_deref())
+            .or(self.subtitle.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| self.lat_lng().map(|(lat, lng)| format!("{lat:.4}, {lng:.4}")))
+    }
+}
+
+/// One device or AirTag/item from `GET /icloud/findmy/devices`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FindMyDevice {
+    pub id: Option<String>,
+    pub identifier: Option<String>,
+    pub name: Option<String>,
+    pub device_display_name: Option<String>,
+    pub model_display_name: Option<String>,
+    pub device_model: Option<String>,
+    pub device_class: Option<String>,
+    #[serde(deserialize_with = "lenient_bool")]
+    pub is_mac: Option<bool>,
+    #[serde(deserialize_with = "lenient_bool_default")]
+    pub is_considered_accessory: bool,
+    pub battery_status: Option<String>,
+    pub battery_level: Option<f64>,
+    pub address: Option<FindMyAddress>,
+    pub location: Option<FindMyLocation>,
+    pub crowd_sourced_location: Option<FindMyLocation>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub safe_locations: Vec<FindMySafeLocation>,
+    pub role: Option<FindMyRole>,
+    pub group_name: Option<String>,
+    pub serial_number: Option<String>,
+}
+
+impl FindMyDevice {
+    pub fn stable_id(&self) -> Option<&str> {
+        self.id
+            .as_deref()
+            .or(self.identifier.as_deref())
+            .or(self.serial_number.as_deref())
+            .or(self.name.as_deref())
+    }
+
+    pub fn is_item(&self) -> bool {
+        self.role.is_some() || self.identifier.is_some()
+    }
+
+    pub fn display_name(&self) -> &str {
+        self.name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                self.device_display_name
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .or_else(|| {
+                self.model_display_name
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+            })
+            .unwrap_or("Unknown Device")
+    }
+
+    pub fn effective_location(&self) -> Option<&FindMyLocation> {
+        self.location
+            .as_ref()
+            .filter(|l| l.lat_lng().is_some())
+            .or_else(|| {
+                self.crowd_sourced_location
+                    .as_ref()
+                    .filter(|l| l.lat_lng().is_some())
+            })
+    }
+
+    pub fn lat_lng(&self) -> Option<(f64, f64)> {
+        self.effective_location().and_then(FindMyLocation::lat_lng)
+    }
+
+    pub fn display_location(&self) -> Option<String> {
+        if let Some(name) = self
+            .safe_locations
+            .first()
+            .and_then(|s| s.name.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(name.to_owned());
+        }
+        if let Some(addr) = &self.address
+            && let Some(text) = addr.display()
+        {
+            return Some(text);
+        }
+        self.lat_lng()
+            .map(|(lat, lng)| format!("{lat:.4}, {lng:.4}"))
+    }
+
+    pub fn battery_percent(&self) -> Option<u8> {
+        let level = self.battery_level?;
+        if !level.is_finite() || level < 0.0 {
+            return None;
+        }
+        let pct = if level <= 1.0 { level * 100.0 } else { level };
+        Some(pct.round().clamp(0.0, 100.0) as u8)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FindMyAddress {
+    pub label: Option<String>,
+    pub map_item_full_address: Option<String>,
+    pub street_address: Option<String>,
+    pub locality: Option<String>,
+    pub administrative_area: Option<String>,
+    #[serde(deserialize_with = "null_as_default")]
+    pub formatted_address_lines: Vec<String>,
+}
+
+impl FindMyAddress {
+    pub fn display(&self) -> Option<String> {
+        self.label
+            .as_deref()
+            .or(self.map_item_full_address.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                let joined = self
+                    .formatted_address_lines
+                    .iter()
+                    .map(|l| l.trim())
+                    .filter(|l| !l.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                (!joined.is_empty()).then_some(joined)
+            })
+            .or_else(|| {
+                let parts: Vec<&str> = [
+                    self.street_address.as_deref(),
+                    self.locality.as_deref(),
+                    self.administrative_area.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+                (!parts.is_empty()).then(|| parts.join(", "))
+            })
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FindMyLocation {
+    pub latitude: Option<f64>,
+    pub longitude: Option<f64>,
+    #[serde(deserialize_with = "lenient_i64")]
+    pub time_stamp: Option<i64>,
+    #[serde(deserialize_with = "lenient_bool")]
+    pub is_old: Option<bool>,
+    #[serde(deserialize_with = "lenient_bool")]
+    pub is_inaccurate: Option<bool>,
+    pub horizontal_accuracy: Option<f64>,
+}
+
+impl FindMyLocation {
+    pub fn lat_lng(&self) -> Option<(f64, f64)> {
+        let (lat, lng) = (self.latitude?, self.longitude?);
+        if !lat.is_finite() || !lng.is_finite() || (lat == 0.0 && lng == 0.0) {
+            return None;
+        }
+        Some((lat, lng))
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct FindMySafeLocation {
+    pub name: Option<String>,
+    pub identifier: Option<String>,
+    pub address: Option<FindMyAddress>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FindMyRole {
+    pub name: Option<String>,
+    pub emoji: Option<String>,
+    #[serde(deserialize_with = "lenient_i64")]
+    pub identifier: Option<i64>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ContactAddress {
@@ -354,5 +602,46 @@ mod tests {
         assert!(info.private_api_ready());
         assert_eq!(info.macos(), Some((14, 4)));
         assert!(info.supports_edits());
+    }
+
+    #[test]
+    fn reads_findmy_friends_and_devices() {
+        let friend: FindMyFriend = serde_json::from_value(json!({
+            "handle": "+15551234567",
+            "coordinates": [30.2672, -97.7431],
+            "short_address": "Austin, TX",
+            "long_address": "123 Congress Ave, Austin, TX",
+            "last_updated": 1_700_000_000_000i64,
+            "is_locating_in_progress": 0,
+            "status": "live"
+        }))
+        .unwrap();
+        assert_eq!(friend.address(), Some("+15551234567"));
+        assert_eq!(friend.lat_lng(), Some((30.2672, -97.7431)));
+        assert!(friend.is_live());
+        assert_eq!(friend.display_location().as_deref(), Some("Austin, TX"));
+
+        let empty_coords: FindMyFriend = serde_json::from_value(json!({
+            "handle": "alex@example.com",
+            "coordinates": [0, 0],
+            "status": "legacy"
+        }))
+        .unwrap();
+        assert_eq!(empty_coords.lat_lng(), None);
+
+        let device: FindMyDevice = serde_json::from_value(json!({
+            "id": "dev-1",
+            "name": "Ben's Keys",
+            "batteryLevel": 0.85,
+            "role": { "name": "Keys", "emoji": "🔑", "identifier": 1 },
+            "safeLocations": [{ "name": "Home" }],
+            "location": { "latitude": 30.26, "longitude": -97.74, "timeStamp": 1_700_000_000_000i64 }
+        }))
+        .unwrap();
+        assert!(device.is_item());
+        assert_eq!(device.display_name(), "Ben's Keys");
+        assert_eq!(device.battery_percent(), Some(85));
+        assert_eq!(device.display_location().as_deref(), Some("Home"));
+        assert_eq!(device.lat_lng(), Some((30.26, -97.74)));
     }
 }

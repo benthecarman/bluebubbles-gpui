@@ -275,8 +275,16 @@ fn attachment_summary(m: &MessageRow) -> String {
     }
     let kind = |a: &&bb_store::AttachmentRow| {
         let mime = a.mime_type.as_deref().unwrap_or_default();
+        let uti = a.uti.as_deref().unwrap_or_default();
+        let is_loc = mime == "text/x-vlocation"
+            || uti == "public.vlocation"
+            || a.transfer_name
+                .as_deref()
+                .is_some_and(|n| n.to_ascii_lowercase().ends_with(".loc.vcf"));
         if a.is_sticker {
             "Sticker"
+        } else if is_loc {
+            "Location"
         } else if mime.starts_with("image/") {
             "Image"
         } else if mime.starts_with("video/") {

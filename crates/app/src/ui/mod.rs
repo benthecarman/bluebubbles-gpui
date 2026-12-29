@@ -1,5 +1,6 @@
 pub mod composer;
 pub mod conversation;
+pub mod findmy;
 pub mod login;
 pub mod main_view;
 pub mod media;

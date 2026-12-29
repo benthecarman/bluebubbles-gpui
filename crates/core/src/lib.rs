@@ -9,6 +9,7 @@ pub mod app_message;
 pub mod avatar;
 mod downloads;
 mod engine;
+pub mod findmy;
 pub mod names;
 mod outbox;
 pub mod rich_link;
@@ -20,6 +21,7 @@ pub use engine::{
     Connection, Engine, EngineConfig, EngineError, EngineEvent, Features, Notification, Status,
     TextMessage, Timings,
 };
+pub use findmy::FindMyState;
 pub use names::{Names, Photo};
 pub use tapback::{Reaction, Tapback};
 

@@ -6,7 +6,7 @@ use crate::notify::{self, Notifier, Response};
 use crate::runtime::Runtime;
 use crate::shell;
 use bb_api::ServerConfig;
-use bb_core::{Engine, EngineConfig, EngineEvent, Region, Status};
+use bb_core::{Engine, EngineConfig, EngineEvent, FindMyState, Region, Status};
 use bb_store::{Changes, Store};
 use futures::StreamExt;
 use gpui_kit::*;
@@ -31,6 +31,8 @@ pub enum SessionEvent {
     HistoryFailed {
         chat_id: i64,
     },
+    /// Find My friend or device locations changed.
+    FindMy,
 }
 
 pub struct Session {
@@ -40,6 +42,7 @@ pub struct Session {
     pub store: Store,
     pub region: Region,
     pub status: Status,
+    pub findmy: Arc<FindMyState>,
     typing: HashSet<i64>,
     notifier: Rc<Notifier>,
     counting: bool,
@@ -94,6 +97,7 @@ impl Session {
                 store,
                 region,
                 status,
+                findmy: Arc::default(),
                 typing: HashSet::new(),
                 notifier: Rc::new(notifier),
                 counting: false,
@@ -171,6 +175,11 @@ impl Session {
             }
             EngineEvent::HistoryFailed { chat_id } => {
                 cx.emit(SessionEvent::HistoryFailed { chat_id });
+            }
+            EngineEvent::FindMy(state) => {
+                self.findmy = state;
+                cx.emit(SessionEvent::FindMy);
+                cx.notify();
             }
             EngineEvent::ServerMoved { url } => {
                 tracing::info!("the server moved to {url}");

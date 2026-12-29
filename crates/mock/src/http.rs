@@ -35,6 +35,16 @@ pub(crate) fn router(shared: Shared) -> Router {
         .route("/api/v1/attachment/{guid}/download", get(download))
         .route("/api/v1/contact", get(contacts))
         .route("/api/v1/icloud/contact", get(icloud_contact))
+        .route("/api/v1/icloud/findmy/friends", get(findmy_friends))
+        .route(
+            "/api/v1/icloud/findmy/friends/refresh",
+            post(findmy_friends),
+        )
+        .route("/api/v1/icloud/findmy/devices", get(findmy_devices))
+        .route(
+            "/api/v1/icloud/findmy/devices/refresh",
+            post(findmy_devices),
+        )
         .with_state(shared)
 }
 
@@ -699,6 +709,13 @@ async fn icloud_contact(
     if !state.info.private_api_ready() {
         return no_private_api();
     }
+    if state.fail_shared_photos {
+        return error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Shared contact helper unavailable",
+            None,
+        );
+    }
     let address = q.get("address").cloned();
     let Some(address) = address else {
         return ok(json!({ "name": "Me", "avatar": null }));
@@ -729,4 +746,29 @@ async fn contacts(State(s): State<Shared>, Query(q): Q, method: Method, uri: Uri
         c.avatar = Some(c.avatar.take().filter(|_| photos).unwrap_or_default());
     }
     ok(serde_json::to_value(contacts).unwrap_or_default())
+}
+
+async fn findmy_friends(
+    State(s): State<Shared>,
+    Query(q): Q,
+    method: Method,
+    uri: Uri,
+) -> Response {
+    authed!(s, q, method, uri);
+    let state = s.lock();
+    if !state.info.private_api_ready() {
+        return no_private_api();
+    }
+    ok(serde_json::to_value(&state.findmy_friends).unwrap_or_default())
+}
+
+async fn findmy_devices(
+    State(s): State<Shared>,
+    Query(q): Q,
+    method: Method,
+    uri: Uri,
+) -> Response {
+    authed!(s, q, method, uri);
+    let state = s.lock();
+    ok(serde_json::to_value(&state.findmy_devices).unwrap_or(Value::Null))
 }

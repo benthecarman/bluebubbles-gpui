@@ -5,6 +5,7 @@ use crate::credentials;
 use crate::runtime::Runtime;
 use crate::session::Session;
 use crate::shell::{self, Shell};
+use crate::ui::findmy::{FindMy, FindMyEvent};
 use crate::ui::login::{Login, LoginEvent};
 use crate::ui::main_view::{MainEvent, MainView};
 use crate::ui::settings::{Settings, SettingsEvent};
@@ -22,6 +23,7 @@ enum Screen {
 pub struct Workspace {
     screen: Screen,
     settings: Option<Entity<Settings>>,
+    findmy: Option<Entity<FindMy>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -46,6 +48,7 @@ impl Workspace {
         let mut this = Self {
             screen: Screen::Starting,
             settings: None,
+            findmy: None,
             _subscriptions: vec![appearance, buttons],
         };
         this.start(window, cx);
@@ -102,6 +105,7 @@ impl Workspace {
         if self.settings.is_some() {
             return;
         }
+        self.findmy = None;
         let settings = cx.new(|cx| Settings::new(window, cx));
         let sub = cx.subscribe_in(
             &settings,
@@ -116,6 +120,31 @@ impl Workspace {
         self._subscriptions.push(sub);
         settings.focus_handle(cx).focus(window, cx);
         self.settings = Some(settings);
+        cx.notify();
+    }
+
+    pub fn open_findmy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.findmy.is_some() {
+            return;
+        }
+        let Some(session) = shell::session(cx) else {
+            return;
+        };
+        self.settings = None;
+        let findmy = cx.new(|cx| FindMy::new(session, window, cx));
+        let sub = cx.subscribe_in(
+            &findmy,
+            window,
+            |this, _, event: &FindMyEvent, _, cx| match event {
+                FindMyEvent::Close => {
+                    this.findmy = None;
+                    cx.notify();
+                }
+            },
+        );
+        self._subscriptions.push(sub);
+        findmy.focus_handle(cx).focus(window, cx);
+        self.findmy = Some(findmy);
         cx.notify();
     }
 
@@ -202,10 +231,14 @@ impl Render for Workspace {
                 .on_action(cx.listener(|this, _: &shell::OpenSettings, window, cx| {
                     this.open_settings(window, cx)
                 }))
+                .on_action(cx.listener(|this, _: &shell::OpenFindMy, window, cx| {
+                    this.open_findmy(window, cx)
+                }))
                 .bg(colors.window)
                 .text_color(colors.text)
                 .child(content)
-                .children(self.settings.clone()),
+                .children(self.settings.clone())
+                .children(self.findmy.clone()),
         )
     }
 }

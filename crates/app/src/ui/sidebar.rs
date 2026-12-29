@@ -2,7 +2,7 @@
 //! unread dot, newest first, with search.
 
 use crate::session::{Session, SessionEvent};
-use crate::shell::{self, OpenSettings};
+use crate::shell::{self, OpenFindMy, OpenSettings};
 use crate::ui::people::{self, Photos};
 use crate::ui::time;
 use crate::ui::window_controls::{self, Side};
@@ -35,10 +35,16 @@ fn more_menu(any_unread: bool, private_api: bool, colors: Colors) -> impl IntoEl
                     "Only on this computer without the Private API",
                 ));
             }
-            menu.separator().item(
-                PopupMenuItem::new("Settings…")
-                    .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenSettings), cx)),
-            )
+            menu.separator()
+                .item(
+                    PopupMenuItem::new("Find My…")
+                        .on_click(|_, window, cx| window.dispatch_action(Box::new(OpenFindMy), cx)),
+                )
+                .item(
+                    PopupMenuItem::new("Settings…").on_click(|_, window, cx| {
+                        window.dispatch_action(Box::new(OpenSettings), cx)
+                    }),
+                )
         });
     // Around the popover, so its trigger sees the press first.
     window_controls::not_title_bar(div().id("more-menu").child(menu))

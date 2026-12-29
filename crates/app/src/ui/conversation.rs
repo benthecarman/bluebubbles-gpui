@@ -18,6 +18,7 @@ use crate::ui::transcript::{
 };
 use crate::ui::window_controls::{self, Side};
 use bb_core::app_message::{AppKind, AppMessage};
+use bb_core::findmy::{self, LocationPin};
 use bb_core::{Names, Reaction, Tapback, tapback};
 use bb_store::{AttachmentRow, ChatRow, MessageRow};
 use bb_ui::theme::{GROUP_GAP, GROUPED_GAP, TAIL};
@@ -54,6 +55,9 @@ pub fn init(cx: &mut App) {
 /// image we can decode (it shows as a file instead).
 type Thumbs = HashMap<String, Option<Arc<RenderImage>>>;
 
+/// Parsed `.loc.vcf` shared location pins by attachment GUID.
+type Locations = HashMap<String, Option<LocationPin>>;
+
 pub struct Conversation {
     session: Entity<Session>,
     pub chat_id: i64,
@@ -81,6 +85,7 @@ pub struct Conversation {
     associated: HashMap<String, Vec<MessageRow>>,
     originals: HashMap<String, MessageRow>,
     thumbs: Rc<Thumbs>,
+    locations: Rc<Locations>,
     decoding: HashSet<String>,
     /// Downloads asked of the engine, so each is asked once.
     requested: HashSet<String>,
@@ -127,6 +132,11 @@ impl Conversation {
                     this.reload(window, cx);
                 }
                 SessionEvent::Typing { chat_id } if *chat_id == this.chat_id => this.rebuild(cx),
+                SessionEvent::FindMy => {
+                    if this.details {
+                        cx.notify();
+                    }
+                }
                 SessionEvent::HistoryFailed { chat_id } if *chat_id == this.chat_id => {
                     this.wants_older = false;
                     this.history_failed = true;
@@ -175,6 +185,7 @@ impl Conversation {
             associated: HashMap::new(),
             originals: HashMap::new(),
             thumbs: Rc::default(),
+            locations: Rc::default(),
             decoding: HashSet::new(),
             requested: HashSet::new(),
             opening: Rc::default(),
@@ -329,6 +340,7 @@ impl Conversation {
         let transcript = self.transcript.clone();
         let mut wanted = Vec::new();
         let mut decode = Vec::new();
+        let mut parse_locs = Vec::new();
         let mut copy_paths = Vec::new();
         for item in &transcript.items {
             let Item::Bubble(b) = item else {
@@ -363,11 +375,37 @@ impl Conversation {
                     }
                 }
             }
+            for m in b.media.iter().filter(|m| m.kind == MediaKind::Location) {
+                let a = &m.attachment;
+                match on_disk(a) {
+                    Some(path) => {
+                        if !self.locations.contains_key(&a.guid)
+                            && self.decoding.insert(a.guid.clone())
+                        {
+                            parse_locs.push((a.guid.clone(), path));
+                        }
+                    }
+                    None => {
+                        if a.total_bytes.unwrap_or(0) <= AUTO_DOWNLOAD_MAX
+                            && self.requested.insert(a.guid.clone())
+                        {
+                            wanted.push(a.guid.clone());
+                        }
+                    }
+                }
+            }
             for m in &b.media {
                 if let Some(path) = on_disk(&m.attachment) {
                     if self.opening.contains(&m.attachment.guid) {
                         Rc::make_mut(&mut self.opening).remove(&m.attachment.guid);
-                        cx.open_with_system(&path);
+                        if m.kind == MediaKind::Location
+                            && let Ok(raw) = std::fs::read_to_string(&path)
+                            && let Some(pin) = findmy::parse_vlocation(&raw)
+                        {
+                            cx.open_url(&pin.maps_url());
+                        } else {
+                            cx.open_with_system(&path);
+                        }
                     }
                     if self.copying.remove(&m.attachment.guid) {
                         copy_paths.push(path);
@@ -378,6 +416,9 @@ impl Conversation {
         engine.download_all(wanted);
         for (guid, path, video) in decode.into_iter().rev() {
             self.decode(guid, path, video, cx);
+        }
+        for (guid, path) in parse_locs {
+            self.parse_location(guid, path, cx);
         }
         for path in copy_paths {
             self.copy_image_file(path, cx);
@@ -401,6 +442,28 @@ impl Conversation {
                 if let Some(ix) = this.transcript.items.iter().position(|item| {
                     matches!(item, Item::Bubble(b) if b.media.iter().any(|m| m.attachment.guid == guid)
                         || b.link.as_ref().and_then(|l| l.image.as_ref()).is_some_and(|a| a.guid == guid))
+                }) {
+                    this.list.remeasure_items(ix..ix + 1);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn parse_location(&mut self, guid: String, path: PathBuf, cx: &mut Context<Self>) {
+        let task = cx.background_spawn(async move {
+            std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|raw| findmy::parse_vlocation(&raw))
+        });
+        cx.spawn(async move |this, cx| {
+            let pin = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.decoding.remove(&guid);
+                Rc::make_mut(&mut this.locations).insert(guid.clone(), pin);
+                if let Some(ix) = this.transcript.items.iter().position(|item| {
+                    matches!(item, Item::Bubble(b) if b.media.iter().any(|m| m.attachment.guid == guid))
                 }) {
                     this.list.remeasure_items(ix..ix + 1);
                 }
@@ -604,6 +667,110 @@ impl Conversation {
                 .on_click(cx.listener(move |this, _, _, cx| this.copy_address(&address, cx)))
         };
 
+        let session = self.session.read(cx);
+        let region = session.region;
+        let findmy_state = session.findmy.clone();
+        let private_api = session.status.features.private_api;
+        let now = chrono::Local::now();
+        let shared_locations: Vec<_> = chat
+            .participants
+            .iter()
+            .filter_map(|addr| {
+                let friend = findmy_state.friend_for(addr, region)?;
+                let coords = friend.lat_lng()?;
+                Some((
+                    self.names.short(addr),
+                    friend
+                        .display_location()
+                        .unwrap_or_else(|| format!("{:.4}, {:.4}", coords.0, coords.1)),
+                    friend.is_live(),
+                    friend.is_locating_in_progress,
+                    friend.last_updated,
+                    coords,
+                ))
+            })
+            .collect();
+        let show_location_section = !shared_locations.is_empty();
+
+        let location_row = |ix: usize,
+                            who: String,
+                            place: String,
+                            live: bool,
+                            locating: bool,
+                            updated: Option<i64>,
+                            coords: (f64, f64)| {
+            let meta = if locating {
+                Some("Locating…".to_owned())
+            } else if live {
+                Some("Live".to_owned())
+            } else {
+                updated
+                    .filter(|&ts| ts > 0)
+                    .map(|ts| time::receipt("Updated", &time::local(ts), &now))
+            };
+            let title = if chat.is_group() {
+                format!("{who} · {place}")
+            } else {
+                place
+            };
+            let url = findmy::maps_url(coords.0, coords.1);
+            div()
+                .id(("detail-loc", ix))
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .px(px(8.))
+                .py(px(6.))
+                .rounded(px(8.))
+                .cursor_pointer()
+                .hover(|d| d.bg(colors.sidebar_hover))
+                .child(
+                    div()
+                        .size(px(SMALL_AVATAR))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(colors.received)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon(Icon::Location, px(15.)).text_color(colors.accent)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .child(div().text_size(m.body()).truncate().child(title))
+                        .when_some(meta, |d, meta| {
+                            d.child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(4.))
+                                    .text_size(m.caption())
+                                    .text_color(if live {
+                                        colors.sms
+                                    } else {
+                                        colors.text_secondary
+                                    })
+                                    .when(live, |d| {
+                                        d.child(div().size(px(6.)).rounded_full().bg(colors.sms))
+                                    })
+                                    .child(meta),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(m.caption())
+                        .text_color(colors.accent)
+                        .child("Maps"),
+                )
+                .on_click(move |_, _, cx| cx.open_url(&url))
+        };
+
         let panel = div()
             .id("chat-details")
             .key_context("ChatDetails")
@@ -647,6 +814,54 @@ impl Conversation {
                             .child(subtitle),
                     ),
             )
+            .when(show_location_section, |d| {
+                let refreshing = findmy_state.refreshing_friends;
+                d.child(div().h(px(1.)).mb(px(6.)).bg(colors.separator))
+                    .child(
+                        div()
+                            .px(px(8.))
+                            .pb(px(4.))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .text_size(m.caption())
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(colors.text_secondary)
+                                    .child("LOCATION"),
+                            )
+                            .when(private_api, |d| {
+                                d.child(
+                                    div()
+                                        .id("details-refresh-location")
+                                        .text_size(m.caption())
+                                        .text_color(if refreshing {
+                                            colors.text_tertiary
+                                        } else {
+                                            colors.accent
+                                        })
+                                        .when(!refreshing, |d| {
+                                            d.cursor_pointer().on_click(cx.listener(
+                                                |this, _, _, cx| {
+                                                    this.session
+                                                        .read(cx)
+                                                        .engine
+                                                        .refresh_findmy_friends();
+                                                },
+                                            ))
+                                        })
+                                        .child(if refreshing { "Refreshing…" } else { "Refresh" }),
+                                )
+                            }),
+                    )
+                    .children(shared_locations.into_iter().enumerate().map(
+                        |(ix, (who, place, live, locating, updated, coords))| {
+                            location_row(ix, who, place, live, locating, updated, coords)
+                        },
+                    ))
+                    .child(div().h(px(6.)))
+            })
             .child(div().h(px(1.)).mb(px(6.)).bg(colors.separator))
             .children(
                 chat.participants
@@ -771,6 +986,7 @@ impl Render for Conversation {
             session: self.session.downgrade(),
             this: cx.entity().downgrade(),
             thumbs: self.thumbs.clone(),
+            locations: self.locations.clone(),
             opening: self.opening.clone(),
             chat_guid: self
                 .chat
@@ -818,6 +1034,7 @@ struct RenderCx {
     session: WeakEntity<Session>,
     this: WeakEntity<Conversation>,
     thumbs: Rc<Thumbs>,
+    locations: Rc<Locations>,
     opening: Rc<HashSet<String>>,
     chat_guid: String,
     /// Tapbacks and replies can be sent (the server has the Private API).
@@ -1255,6 +1472,9 @@ fn tapback_name(t: &Tapback) -> String {
 
 fn media_view(m: &Media, rcx: &RenderCx, cx: &App) -> AnyElement {
     let a = &m.attachment;
+    if m.kind == MediaKind::Location {
+        return location_card(a, rcx.locations.get(&a.guid).cloned().flatten(), rcx, cx);
+    }
     let thumb = rcx.thumbs.get(&a.guid);
     // A video that can't show a frame (no ffmpeg) is a card instead.
     let visual = matches!(m.kind, MediaKind::Image | MediaKind::Video);
@@ -1263,6 +1483,89 @@ fn media_view(m: &Media, rcx: &RenderCx, cx: &App) -> AnyElement {
         return photo(a, thumb.cloned().flatten(), video, rcx, cx);
     }
     file_card(m, rcx, cx)
+}
+
+/// A shared location pin (`.loc.vcf`): opens the coordinates in Maps when
+/// clicked.
+fn location_card(
+    a: &AttachmentRow,
+    pin: Option<LocationPin>,
+    rcx: &RenderCx,
+    cx: &App,
+) -> AnyElement {
+    let colors = *cx.colors();
+    let metrics = cx.theme().metrics();
+    let (title, detail, url) = match pin {
+        Some(pin) => {
+            let coords = format!("{:.4}, {:.4}", pin.lat, pin.lng);
+            let title = pin.name.clone().unwrap_or_else(|| "Shared Location".into());
+            let detail = format!("{coords} · Open in Maps");
+            (title, detail, Some(pin.maps_url()))
+        }
+        None => (
+            "Shared Location".to_owned(),
+            if rcx.opening.contains(&a.guid) {
+                "Loading…".to_owned()
+            } else {
+                "Open in Maps".to_owned()
+            },
+            None,
+        ),
+    };
+    let this = rcx.this.clone();
+    let attachment = a.clone();
+    div()
+        .id(SharedString::from(format!("loc-{}", a.guid)))
+        .w(px(240.))
+        .px(px(12.))
+        .py(px(10.))
+        .rounded(metrics.bubble_radius())
+        .bg(colors.received)
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .child(
+            div()
+                .size(px(32.))
+                .flex_none()
+                .rounded_full()
+                .bg(colors.window)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(icon(Icon::Location, px(16.)).text_color(colors.accent)),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(metrics.message_text())
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(colors.on_received)
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .truncate()
+                        .text_size(metrics.caption())
+                        .text_color(colors.text_secondary)
+                        .child(detail),
+                ),
+        )
+        .on_click(move |_, _, cx| {
+            if let Some(url) = &url {
+                cx.open_url(url);
+            } else {
+                let _ = this.update(cx, |this, cx| this.open_attachment(&attachment, cx));
+            }
+        })
+        .into_any_element()
 }
 
 /// A photo at its own aspect ratio, or a grey box of that size while it
@@ -1343,6 +1646,7 @@ fn file_card(m: &Media, rcx: &RenderCx, cx: &App) -> AnyElement {
         MediaKind::Video => (Icon::Play, "Video".to_owned()),
         MediaKind::Audio => (Icon::Waveform, "Audio Message".to_owned()),
         MediaKind::Image => (Icon::Photo, "Photo".to_owned()),
+        MediaKind::Location => (Icon::Location, "Shared Location".to_owned()),
         MediaKind::File => (
             Icon::Document,
             a.transfer_name.clone().unwrap_or_else(|| "File".into()),
