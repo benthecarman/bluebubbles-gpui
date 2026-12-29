@@ -19,6 +19,7 @@ pub struct ChatRow {
     pub muted: bool,
     pub pinned: Option<i64>,
     pub draft: Option<String>,
+    pub history_started: bool,
     pub history_done: bool,
     pub last_message: Option<MessageRow>,
 }
@@ -265,7 +266,7 @@ fn query_messages(
 }
 
 const CHAT_COLUMNS: &str = "id, guid, style, chat_identifier, display_name, is_archived, complete,
-    last_date, unread, muted, pinned, draft, history_done, last_message_id";
+    last_date, unread, muted, pinned, draft, history_started, history_done, last_message_id";
 
 impl Store {
     /// Chats for the sidebar: pinned first, then most recent.
@@ -278,7 +279,7 @@ impl Store {
         ))?;
         let rows = stmt
             .query_map([include_archived], |r| {
-                Ok((chat_row(r)?, r.get::<_, Option<i64>>(13)?))
+                Ok((chat_row(r)?, r.get::<_, Option<i64>>(14)?))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
         drop(stmt);
@@ -301,7 +302,7 @@ impl Store {
             .query_row(
                 &format!("SELECT {CHAT_COLUMNS} FROM chats WHERE id = ?1"),
                 [id],
-                |r| Ok((chat_row(r)?, r.get::<_, Option<i64>>(13)?)),
+                |r| Ok((chat_row(r)?, r.get::<_, Option<i64>>(14)?)),
             )
             .optional()?;
         Ok(finish_chats(&conn, row.into_iter().collect())?.pop())
@@ -606,7 +607,8 @@ fn chat_row(r: &Row) -> rusqlite::Result<ChatRow> {
         muted: r.get(9)?,
         pinned: r.get(10)?,
         draft: r.get(11)?,
-        history_done: r.get(12)?,
+        history_started: r.get(12)?,
+        history_done: r.get(13)?,
         last_message: None,
     })
 }

@@ -214,11 +214,18 @@ pub fn media_kind(a: &AttachmentRow) -> MediaKind {
     if mime.starts_with("image/")
         || matches!(
             uti,
-            "public.jpeg" | "public.png" | "public.heic" | "com.compuserve.gif"
+            "public.jpeg"
+                | "public.png"
+                | "public.heic"
+                | "public.heif"
+                | "public.tiff"
+                | "com.compuserve.gif"
+                | "org.webmproject.webp"
+                | "com.microsoft.bmp"
         )
         || matches!(
             ext.as_str(),
-            "jpg" | "jpeg" | "png" | "heic" | "heif" | "gif" | "webp" | "tif" | "tiff"
+            "jpg" | "jpeg" | "png" | "heic" | "heif" | "gif" | "webp" | "tif" | "tiff" | "bmp"
         )
     {
         MediaKind::Image

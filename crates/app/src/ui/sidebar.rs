@@ -74,7 +74,10 @@ impl Sidebar {
         let subscriptions = vec![
             cx.subscribe(&session, |this, _, event: &SessionEvent, cx| match event {
                 SessionEvent::Changed(changes) if !changes.chats.is_empty() => this.reload(cx),
-                SessionEvent::ContactsChanged => this.reload(cx),
+                SessionEvent::ContactsChanged => {
+                    this.photos = Photos::default();
+                    this.reload(cx);
+                }
                 SessionEvent::Status => cx.notify(),
                 _ => {}
             }),

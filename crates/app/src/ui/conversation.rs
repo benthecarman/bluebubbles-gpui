@@ -68,6 +68,13 @@ pub struct Conversation {
     reloading: bool,
     reload_again: bool,
     wants_older: bool,
+    /// Stop auto-fetching older history after an error until the user scrolls
+    /// or the connection recovers.
+    history_failed: bool,
+    /// Last seen connection/synced state so retries run on recovery, not every
+    /// periodic sync tick.
+    was_online: bool,
+    was_synced: bool,
     /// Read the cache again on the next render (from places without a
     /// window).
     pending_reload: bool,
@@ -113,11 +120,35 @@ impl Conversation {
                 SessionEvent::Changed(changes) if changes.chats.contains(&this.chat_id) => {
                     this.reload(window, cx)
                 }
-                SessionEvent::ContactsChanged => this.reload(window, cx),
+                SessionEvent::ContactsChanged => {
+                    this.photos = Photos::default();
+                    this.reload(window, cx);
+                }
                 SessionEvent::Typing { chat_id } if *chat_id == this.chat_id => this.rebuild(cx),
+                SessionEvent::HistoryFailed { chat_id } if *chat_id == this.chat_id => {
+                    this.wants_older = false;
+                    this.history_failed = true;
+                }
+                SessionEvent::Status => {
+                    let status = &this.session.read(cx).status;
+                    let online = status.connection == bb_core::Connection::Online;
+                    let synced = status.synced;
+                    let recovered = (online && !this.was_online) || (synced && !this.was_synced);
+                    this.was_online = online;
+                    this.was_synced = synced;
+                    if recovered {
+                        this.history_failed = false;
+                        // Retry any media downloads that gave up while offline
+                        // or during initial sync.
+                        this.requested.clear();
+                        this.fetch_media(cx);
+                        this.ensure_history(cx);
+                    }
+                }
                 _ => {}
             },
         )];
+        let initial_status = session.read(cx).status.clone();
         let mut this = Self {
             session,
             chat_id,
@@ -135,6 +166,9 @@ impl Conversation {
             reloading: false,
             reload_again: false,
             wants_older: false,
+            history_failed: false,
+            was_online: initial_status.connection == bb_core::Connection::Online,
+            was_synced: initial_status.synced,
             pending_reload: false,
             associated: HashMap::new(),
             originals: HashMap::new(),
@@ -261,7 +295,27 @@ impl Conversation {
         self.transcript = Rc::new(next);
         self.wants_older = false;
         self.fetch_media(cx);
+        self.ensure_history(cx);
         cx.notify();
+    }
+
+    /// Fetches messages from the server when a chat hasn't loaded its first
+    /// page yet (e.g. outside the prefetched top chats) or doesn't yet have a
+    /// full page locally, so opening a chat never stalls at 1 message.
+    fn ensure_history(&mut self, cx: &mut Context<Self>) {
+        if self.wants_older || self.reloading || self.history_failed {
+            return;
+        }
+        let Some(chat) = &self.chat else {
+            return;
+        };
+        if chat.history_done {
+            return;
+        }
+        if !chat.history_started || self.rows.len() < self.limit {
+            self.wants_older = true;
+            self.session.read(cx).engine.load_older(self.chat_id);
+        }
     }
 
     /// Downloads the photos in the transcript, decodes the ones on disk,
@@ -395,14 +449,15 @@ impl Conversation {
         let Some(chat) = &self.chat else {
             return;
         };
+        self.history_failed = false;
         let have_more_locally = self.rows.len() >= self.limit;
         if !have_more_locally && chat.history_done {
             return;
         }
         self.wants_older = true;
-        self.limit += PAGE;
         if have_more_locally {
             // The cache has more: read them.
+            self.limit += PAGE;
             self.pending_reload = true;
             cx.notify();
         } else {

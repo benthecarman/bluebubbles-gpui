@@ -27,6 +27,10 @@ pub enum SessionEvent {
         chat_guid: String,
         text: Option<String>,
     },
+    /// Loading older history for `chat_id` failed.
+    HistoryFailed {
+        chat_id: i64,
+    },
 }
 
 pub struct Session {
@@ -164,6 +168,9 @@ impl Session {
             EngineEvent::ChatRead { chat_id } => self.notifier.withdraw(chat_id),
             EngineEvent::NotQueued { chat_guid, text } => {
                 cx.emit(SessionEvent::NotQueued { chat_guid, text });
+            }
+            EngineEvent::HistoryFailed { chat_id } => {
+                cx.emit(SessionEvent::HistoryFailed { chat_id });
             }
             EngineEvent::ServerMoved { url } => {
                 tracing::info!("the server moved to {url}");

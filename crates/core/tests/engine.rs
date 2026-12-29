@@ -606,7 +606,7 @@ async fn history_pages_until_done() {
     }
     let (engine, mut events, store) = synced(&server).await;
     let chat = store.chat_by_guid(&dm(demo::ALEX)).unwrap().unwrap();
-    assert_eq!(store.messages_before(chat.id, None, 500).unwrap().len(), 25);
+    assert_eq!(store.messages_before(chat.id, None, 500).unwrap().len(), 50);
     loop {
         engine.load_older(chat.id);
         wait_event(
@@ -930,4 +930,81 @@ async fn shared_photos_need_the_private_api() {
         !requests.iter().any(|r| r.contains("/icloud/")),
         "{requests:#?}"
     );
+}
+
+#[tokio::test]
+async fn purged_attachment_with_transfer_state_zero_still_downloads() {
+    let server = MockServer::start(PASSWORD).await;
+    server.add_chat(&dm(demo::ALEX), None, &[demo::ALEX]);
+    let (engine, _events, store) = synced(&server).await;
+    server.receive_with(&dm(demo::ALEX), demo::ALEX, "", |m| {
+        m.attachments = vec![bb_api::Attachment {
+            guid: "at-icloud".into(),
+            mime_type: Some("image/jpeg".into()),
+            transfer_name: Some("IMG_0002.JPG".into()),
+            // 0 = not started / purged to iCloud; /download force-downloads it.
+            transfer_state: Some(0),
+            ..Default::default()
+        }];
+    });
+    server.add_attachment_data("at-icloud", "image/jpeg", b"photo bytes".to_vec());
+    wait_until(|| store.attachment("at-icloud").unwrap().is_some()).await;
+    engine.download("at-icloud");
+    wait_until(|| {
+        store
+            .attachment("at-icloud")
+            .unwrap()
+            .unwrap()
+            .local_path
+            .is_some()
+    })
+    .await;
+    let path = store
+        .attachment("at-icloud")
+        .unwrap()
+        .unwrap()
+        .local_path
+        .unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), b"photo bytes");
+    std::fs::remove_dir_all(std::path::Path::new(&path).parent().unwrap()).ok();
+}
+
+#[tokio::test]
+async fn unprefetched_chat_fetches_full_first_page_when_opened() {
+    let server = MockServer::start(PASSWORD).await;
+    // Create 25 chats (more than PREFETCH_CHATS = 20); the oldest chat won't
+    // be prefetched during first_sync, so only its lastMessage is cached.
+    for i in 0..25 {
+        let addr = format!("+1555000{:04}", i);
+        let guid = dm(&addr);
+        server.add_chat(&guid, None, &[&addr]);
+        if i == 0 {
+            server.receive(&guid, &addr, "first message");
+            server.receive(&guid, &addr, "second message");
+            server.receive(&guid, &addr, "third message");
+        } else {
+            server.receive(&guid, &addr, "latest");
+        }
+    }
+    let (engine, _events, store) = synced(&server).await;
+    let oldest_chat = store.chat_by_guid(&dm("+15550000000")).unwrap().unwrap();
+    assert!(!oldest_chat.history_started);
+    assert_eq!(
+        store.messages_before(oldest_chat.id, None, 50).unwrap().len(),
+        1
+    );
+
+    // Opening the chat calls load_older, which fetches from `before = None`.
+    engine.load_older(oldest_chat.id);
+    wait_until(|| {
+        store
+            .chat(oldest_chat.id)
+            .unwrap()
+            .unwrap()
+            .history_started
+    })
+    .await;
+    let loaded = store.messages_before(oldest_chat.id, None, 50).unwrap();
+    assert_eq!(loaded.len(), 3);
+    assert!(store.chat(oldest_chat.id).unwrap().unwrap().history_done);
 }

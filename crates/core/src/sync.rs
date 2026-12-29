@@ -22,8 +22,11 @@ pub(crate) const AVATARS_KEY: &str = "sync.avatars_at";
 const AVATARS_TRIED_KEY: &str = "sync.avatars_tried_at";
 /// After a failed photo download, wait this long before asking again.
 const AVATAR_RETRY_MS: i64 = 30 * 60_000;
+/// Before photos have ever arrived, retry failed attempts sooner.
+const INITIAL_PHOTO_RETRY_MS: i64 = 2 * 60_000;
 /// When the Mac was last asked for photos people share through iMessage.
 const SHARED_PHOTOS_KEY: &str = "sync.shared_photos_at";
+const SHARED_PHOTOS_TRIED_KEY: &str = "sync.shared_photos_tried_at";
 /// Ask again for each person's shared photo after this long.
 const SHARED_RECHECK_MS: i64 = 7 * 24 * 60 * 60_000;
 
@@ -36,7 +39,7 @@ const MESSAGE_PAGE: u32 = 500;
 const CATCH_UP_LIMIT: u32 = 20_000;
 /// Receipts can carry the Mac's clock; look this far behind.
 const RECONCILE_OVERLAP: i64 = 10 * 60_000;
-const PREFETCH_CHATS: usize = 10;
+const PREFETCH_CHATS: usize = 20;
 pub(crate) const HISTORY_PAGE: u32 = 50;
 
 pub(crate) struct Sync {
@@ -114,9 +117,17 @@ impl Sync {
         }
         self.store.set_i64(ROWID_KEY, cursor)?;
         for chat in self.store.chats(false)?.into_iter().take(PREFETCH_CHATS) {
-            let messages = self.api.chat_messages(&chat.guid, None, 25).await?;
-            let done = messages.len() < 25;
-            self.apply_quiet(history_batch(&chat.guid, messages, done))?;
+            match self.api.chat_messages(&chat.guid, None, HISTORY_PAGE).await {
+                Ok(messages) => {
+                    let done = (messages.len() as u32) < HISTORY_PAGE;
+                    self.apply_quiet(history_batch(&chat.guid, messages, done))?;
+                }
+                Err(e) => {
+                    // Don't let one failing chat abort the initial sync,
+                    // catch-up, or contact/photo sync.
+                    tracing::warn!("prefetching chat {}: {e}", chat.guid);
+                }
+            }
         }
         Ok(())
     }
@@ -224,15 +235,28 @@ impl Sync {
             self.store.set_i64(CONTACTS_KEY, now)?;
             let _ = self.tx.send(Internal::ContactsChanged);
         }
-        let due = now - self.store.get_i64(AVATARS_KEY)?.unwrap_or(0) >= every
-            && now - self.store.get_i64(AVATARS_TRIED_KEY)?.unwrap_or(0) >= AVATAR_RETRY_MS;
-        let shared_due =
-            self.private_api && now - self.store.get_i64(SHARED_PHOTOS_KEY)?.unwrap_or(0) >= every;
+        let avatars_at = self.store.get_i64(AVATARS_KEY)?;
+        let avatar_retry = if avatars_at.is_some() {
+            AVATAR_RETRY_MS
+        } else {
+            INITIAL_PHOTO_RETRY_MS
+        };
+        let due = now - avatars_at.unwrap_or(0) >= every
+            && now - self.store.get_i64(AVATARS_TRIED_KEY)?.unwrap_or(0) >= avatar_retry;
+        let shared_at = self.store.get_i64(SHARED_PHOTOS_KEY)?;
+        let shared_retry = if shared_at.is_some() {
+            AVATAR_RETRY_MS
+        } else {
+            INITIAL_PHOTO_RETRY_MS
+        };
+        let shared_due = self.private_api
+            && now - shared_at.unwrap_or(0) >= every
+            && now - self.store.get_i64(SHARED_PHOTOS_TRIED_KEY)?.unwrap_or(0) >= shared_retry;
         if due {
             self.store.set_i64(AVATARS_TRIED_KEY, now)?;
         }
         if shared_due {
-            self.store.set_i64(SHARED_PHOTOS_KEY, now)?;
+            self.store.set_i64(SHARED_PHOTOS_TRIED_KEY, now)?;
         }
         if !due && !shared_due {
             return Ok(());
@@ -258,7 +282,10 @@ impl Sync {
             // without one are asked about.
             if shared_due {
                 match shared_photos(&api, &store, region).await {
-                    Ok(n) => changed += n,
+                    Ok(n) => {
+                        let _ = store.set_i64(SHARED_PHOTOS_KEY, now_ms());
+                        changed += n;
+                    }
                     Err(e) => tracing::warn!("shared photos: {e}"),
                 }
             }
@@ -389,6 +416,7 @@ pub(crate) fn history_batch(chat_guid: &str, messages: Vec<Message>, done: bool)
             .into_iter()
             .map(|m| (Some(chat_guid.to_owned()), m))
             .collect(),
+        history_started: vec![chat_guid.to_owned()],
         history_done: if done {
             vec![chat_guid.to_owned()]
         } else {

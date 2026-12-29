@@ -178,6 +178,10 @@ pub enum EngineEvent {
         chat_guid: String,
         text: Option<String>,
     },
+    /// Loading an older page of history for `chat_id` failed.
+    HistoryFailed {
+        chat_id: i64,
+    },
     /// The server announced a new address.
     ServerMoved {
         url: String,
@@ -245,6 +249,9 @@ pub(crate) enum Internal {
     History {
         chat_id: i64,
         chat_guid: String,
+        had_started: bool,
+        before: Option<i64>,
+        stepped: bool,
         result: Result<Vec<Message>, ApiError>,
     },
     Downloaded {
@@ -931,14 +938,36 @@ impl Core {
             self.loading_history.remove(&chat_id);
             return;
         };
-        let before = self.store.oldest_message_date(chat_id).ok().flatten();
+        // A chat that only has its slim `lastMessage` from the chat list
+        // fetches from the top (`before = None`) so its latest messages arrive
+        // with full attachments, attributed bodies and link payloads.
+        let had_started = chat.history_started;
+        let before = if had_started {
+            self.store.oldest_message_date(chat_id).ok().flatten()
+        } else {
+            None
+        };
+        self.spawn_history(chat_id, chat.guid, had_started, before, false);
+    }
+
+    fn spawn_history(
+        &self,
+        chat_id: i64,
+        chat_guid: String,
+        had_started: bool,
+        before: Option<i64>,
+        stepped: bool,
+    ) {
         let api = self.api.clone();
         let tx = self.internal.clone();
         tokio::spawn(async move {
-            let result = api.chat_messages(&chat.guid, before, HISTORY_PAGE).await;
+            let result = api.chat_messages(&chat_guid, before, HISTORY_PAGE).await;
             let _ = tx.send(Internal::History {
                 chat_id,
-                chat_guid: chat.guid,
+                chat_guid,
+                had_started,
+                before,
+                stepped,
                 result,
             });
         });
@@ -976,11 +1005,14 @@ impl Core {
         let path = self.attachments_dir.join(downloads::file_name(&attachment));
         let api = self.api.clone();
         let tx = self.internal.clone();
-        // The server streams whatever is on disk, so a file still reaching
-        // the Mac would come back cut short.
+        // The server streams whatever is on disk, so a file actively
+        // transferring to the Mac right now (states 1..=4) would come back
+        // cut short. State 0 (not started / purged to iCloud) and 6 still go
+        // to /download, where the server either serves the file or
+        // force-downloads it from iCloud.
         let check_transfer = attachment
             .transfer_state
-            .is_some_and(|s| s != TRANSFER_DONE);
+            .is_some_and(|s| (1..TRANSFER_DONE).contains(&s));
         tokio::spawn(async move {
             let result = async {
                 if check_transfer {
@@ -989,7 +1021,7 @@ impl Core {
                         .await
                         .map_err(|e| e.to_string())?
                         .transfer_state;
-                    if state.is_some_and(|s| s != TRANSFER_DONE) {
+                    if state.is_some_and(|s| (1..TRANSFER_DONE).contains(&s)) {
                         return Err(format!("still transferring (state {state:?})"));
                     }
                 }
@@ -997,6 +1029,9 @@ impl Core {
                     .download_attachment(&guid, Default::default())
                     .await
                     .map_err(|e| e.to_string())?;
+                if bytes.is_empty() {
+                    return Err("server returned an empty attachment".into());
+                }
                 if let Some(dir) = path.parent() {
                     tokio::fs::create_dir_all(dir)
                         .await
@@ -1443,6 +1478,7 @@ impl Core {
                 }
             }
             Internal::Info(Ok(info)) => {
+                let had_private = self.status.features.private_api;
                 let features = Features {
                     private_api: info.private_api_ready(),
                     edits: info.supports_edits(),
@@ -1451,6 +1487,9 @@ impl Core {
                 };
                 self.info = Some(info);
                 self.set_status(|s| s.features = features);
+                if !had_private && self.status.features.private_api && self.status.synced {
+                    self.request_sync();
+                }
             }
             Internal::Info(Err(e)) => tracing::debug!("server info: {e}"),
             Internal::Sent(job, outcome) => self.on_sent(job, outcome),
@@ -1473,24 +1512,54 @@ impl Core {
             Internal::History {
                 chat_id,
                 chat_guid,
+                had_started,
+                before,
+                stepped,
                 result,
-            } => {
-                self.loading_history.remove(&chat_id);
-                match result {
-                    Ok(messages) => {
-                        let done = (messages.len() as u32) < HISTORY_PAGE;
-                        let batch = sync::history_batch(&chat_guid, messages, done);
-                        if let Some(changes) = self.report("history", self.store.apply(batch)) {
-                            // Even an empty page changes the chat's
-                            // history_done, which the view waits on.
-                            let mut changes = changes;
-                            changes.chats.insert(chat_id);
-                            self.after_apply(changes, i64::MAX);
-                        }
+            } => match result {
+                Ok(messages) => {
+                    let full_page = (messages.len() as u32) >= HISTORY_PAGE;
+                    let mut done = !full_page;
+                    let batch = sync::history_batch(&chat_guid, messages, done);
+                    let changes = self.report("history", self.store.apply(batch));
+                    let oldest_after = self.store.oldest_message_date(chat_id).ok().flatten();
+                    // The server's `before` is inclusive (<=). If a full page
+                    // added nothing and didn't move the oldest timestamp, step
+                    // back 1 ms once so paging doesn't stall on identical dates.
+                    let stalled = had_started
+                        && full_page
+                        && before.is_some()
+                        && oldest_after == before
+                        && changes
+                            .as_ref()
+                            .is_some_and(|c| c.inserted.is_empty());
+                    if stalled && !stepped {
+                        let next_before = before.map(|t| t.saturating_sub(1));
+                        self.spawn_history(chat_id, chat_guid, true, next_before, true);
+                        return;
                     }
-                    Err(e) => tracing::warn!("loading history: {e}"),
+                    if stalled && stepped {
+                        done = true;
+                        let _ = self.store.apply(Batch {
+                            history_done: vec![chat_guid.clone()],
+                            ..Default::default()
+                        });
+                    }
+                    self.loading_history.remove(&chat_id);
+                    if let Some(mut changes) = changes {
+                        // Even an empty page changes the chat's
+                        // history_started/history_done, which the view waits on.
+                        changes.chats.insert(chat_id);
+                        let _ = done;
+                        self.after_apply(changes, i64::MAX);
+                    }
                 }
-            }
+                Err(e) => {
+                    self.loading_history.remove(&chat_id);
+                    tracing::warn!("loading history: {e}");
+                    self.emit(EngineEvent::HistoryFailed { chat_id });
+                }
+            },
         }
     }
 

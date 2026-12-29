@@ -157,4 +157,10 @@ CREATE TABLE shared_photos (
     checked_at INTEGER NOT NULL
 );
 "#,
+    // 3: whether a chat's first history page has been fetched (as opposed to
+    // only having its slim `lastMessage` from the chat list).
+    r#"
+ALTER TABLE chats ADD COLUMN history_started INTEGER NOT NULL DEFAULT 0;
+UPDATE chats SET history_started = 1 WHERE history_done = 1;
+"#,
 ];

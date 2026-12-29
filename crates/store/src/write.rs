@@ -13,6 +13,8 @@ pub struct Batch {
     pub messages: Vec<(Option<String>, Message)>,
     /// Server read-state changes: `(chat guid, read)`.
     pub read_states: Vec<(String, bool)>,
+    /// Chats whose first page of history has been fetched.
+    pub history_started: Vec<String>,
     /// Chats whose oldest message has been fetched.
     pub history_done: Vec<String>,
 }
@@ -99,9 +101,20 @@ impl Store {
                 changes.chats.insert(id);
             }
         }
+        for guid in &batch.history_started {
+            if let Some(id) = find_chat(&tx, guid)? {
+                tx.execute(
+                    "UPDATE chats SET history_started = 1 WHERE id = ?1",
+                    [id],
+                )?;
+            }
+        }
         for guid in &batch.history_done {
             if let Some(id) = find_chat(&tx, guid)? {
-                tx.execute("UPDATE chats SET history_done = 1 WHERE id = ?1", [id])?;
+                tx.execute(
+                    "UPDATE chats SET history_started = 1, history_done = 1 WHERE id = ?1",
+                    [id],
+                )?;
             }
         }
         for &chat in &changes.chats.clone() {
