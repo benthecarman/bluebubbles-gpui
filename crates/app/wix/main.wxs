@@ -87,7 +87,7 @@
                            TerminateProcess="0"
                            RebootPrompt="no" />
     <InstallExecuteSequence>
-      <Custom Action="WixCloseApplications" Before="RemoveExistingProducts" />
+      <Custom Action="WixCloseApplications" Before="InstallInitialize" />
     </InstallExecuteSequence>
 
     <Feature Id="Main" Title="BlueBubbles" Level="1">
