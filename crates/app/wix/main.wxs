@@ -80,15 +80,14 @@
     </Directory>
 
     <!-- It keeps running in the tray, which would hold the .exe through
-         an upgrade or uninstall: stop it before any file is touched. -->
+         an upgrade or uninstall: stop it before any file is touched.
+         WixUtilExtension schedules WixCloseApplications automatically inside
+         the transaction (after InstallInitialize / RemoveExistingProducts). -->
     <util:CloseApplication Id="CloseBlueBubbles"
                            Target="BlueBubbles.exe"
                            CloseMessage="yes"
                            TerminateProcess="0"
                            RebootPrompt="no" />
-    <InstallExecuteSequence>
-      <Custom Action="WixCloseApplications" Before="InstallInitialize" />
-    </InstallExecuteSequence>
 
     <Feature Id="Main" Title="BlueBubbles" Level="1">
       <ComponentRef Id="App" />
