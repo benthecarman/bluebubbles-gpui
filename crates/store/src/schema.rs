@@ -163,4 +163,9 @@ CREATE TABLE shared_photos (
 ALTER TABLE chats ADD COLUMN history_started INTEGER NOT NULL DEFAULT 0;
 UPDATE chats SET history_started = 1 WHERE history_done = 1;
 "#,
+    // 4: location-sharing event metadata (`item_type = 4`).
+    r#"
+ALTER TABLE messages ADD COLUMN share_status INTEGER;
+ALTER TABLE messages ADD COLUMN share_direction INTEGER;
+"#,
 ];

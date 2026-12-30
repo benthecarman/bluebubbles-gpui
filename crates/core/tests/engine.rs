@@ -28,6 +28,7 @@ fn timings() -> Timings {
         contacts_every: Duration::from_secs(600),
         notify_window: Duration::from_secs(900),
         download_retry: Duration::from_millis(40),
+        findmy_bridge_poll: Duration::from_secs(600),
         socket_backoff: Backoff {
             min: Duration::from_millis(20),
             max: Duration::from_millis(100),

@@ -752,6 +752,8 @@ fn upsert_message(
         ":quietly": m.was_delivered_quietly,
         ":notify": m.did_notify_recipient,
         ":audio": m.is_audio_message,
+        ":share_status": m.share_status,
+        ":share_direction": m.share_direction,
         ":send_state": send_state,
     };
     let id = match existing {
@@ -799,6 +801,8 @@ fn upsert_message(
                      delivered_quietly = COALESCE(:quietly, delivered_quietly),
                      did_notify_recipient = COALESCE(:notify, did_notify_recipient),
                      is_audio = COALESCE(:audio, is_audio),
+                     share_status = COALESCE(:share_status, share_status),
+                     share_direction = COALESCE(:share_direction, share_direction),
                      send_state = :send_state,
                      send_error = CASE WHEN :send_state = 0 THEN NULL ELSE send_error END
                  WHERE id = :id AND chat_id = :chat",
@@ -823,13 +827,14 @@ fn upsert_message(
                      group_action_type, group_title, other_handle, balloon_bundle_id,
                      associated_guid, associated_type, associated_part, thread_originator_guid,
                      thread_originator_part, effect, attributed_body, summary_info, payload_data,
-                     part_count, delivered_quietly, did_notify_recipient, is_audio, send_state)
+                     part_count, delivered_quietly, did_notify_recipient, is_audio,
+                     share_status, share_direction, send_state)
                  VALUES (:guid, :chat, :rowid, :sender, :service, :from_me, :text, :subject,
                      COALESCE(:created, 0), :delivered, :read, :edited, :retracted, :played,
                      :is_delivered, :error, :item_type, :action, :group_title, :other_handle,
                      :balloon, :assoc_guid, :assoc_type, :assoc_part, :thread_guid, :thread_part,
                      :effect, :body, :summary, :payload, :part_count, :quietly, :notify, :audio,
-                     :send_state)",
+                     :share_status, :share_direction, :send_state)",
                 p,
             )?;
             let id = tx.last_insert_rowid();

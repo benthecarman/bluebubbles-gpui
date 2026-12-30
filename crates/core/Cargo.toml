@@ -10,6 +10,8 @@ publish.workspace = true
 bb-api = { path = "../api" }
 bb-socket = { path = "../socket" }
 bb-store = { path = "../store" }
+base64 = "0.22"
+flate2 = "1"
 image.workspace = true
 phonenumber = "0.3"
 serde.workspace = true

@@ -34,6 +34,12 @@ pub fn display_size(width: Option<i64>, height: Option<i64>) -> (f32, f32) {
     ((w * scale).max(MIN_SIDE), (h * scale).max(MIN_SIDE))
 }
 
+/// Decodes raw image bytes (e.g. a Find My map screenshot) into a texture-ready
+/// image no larger than [`THUMB_MAX`].
+pub fn from_bytes(bytes: &[u8]) -> Option<Arc<RenderImage>> {
+    decode(bytes).map(render)
+}
+
 /// Decodes `path` into a texture-ready image no larger than [`THUMB_MAX`],
 /// upright per its EXIF orientation. GIFs keep their animation.
 pub fn thumbnail(path: &Path) -> Option<Arc<RenderImage>> {

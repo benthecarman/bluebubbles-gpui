@@ -9,6 +9,14 @@ fn fallback_path() -> std::path::PathBuf {
     data_dir().join("password")
 }
 
+fn bridge_fallback_path() -> std::path::PathBuf {
+    data_dir().join("findmy-bridge-token")
+}
+
+fn bridge_key(url: &str) -> String {
+    format!("findmy-bridge:{url}")
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Where {
     Keyring,
@@ -32,7 +40,7 @@ pub async fn save(server: &str, password: &str) -> Where {
         }
         Err(e) => {
             tracing::warn!("no keyring ({e}); keeping the password in a private file");
-            match write_private(&format!("{server}\n{password}")) {
+            match write_private(&fallback_path(), &format!("{server}\n{password}")) {
                 Ok(()) => Where::File,
                 Err(e) => {
                     tracing::error!("could not store the password: {e}");
@@ -41,6 +49,40 @@ pub async fn save(server: &str, password: &str) -> Where {
             }
         }
     }
+}
+
+pub async fn load_bridge(url: &str) -> Option<String> {
+    let key = bridge_key(url);
+    if let Some(token) = keyring::load(&key).await {
+        return Some(token);
+    }
+    let stored = std::fs::read_to_string(bridge_fallback_path()).ok()?;
+    let (saved_url, token) = stored.split_once('\n')?;
+    (saved_url == url).then(|| token.to_owned())
+}
+
+pub async fn save_bridge(url: &str, token: &str) -> Where {
+    let key = bridge_key(url);
+    match keyring::save(&key, token).await {
+        Ok(()) => {
+            let _ = std::fs::remove_file(bridge_fallback_path());
+            Where::Keyring
+        }
+        Err(e) => {
+            tracing::warn!("no keyring ({e}); keeping the Find My bridge token in a private file");
+            match write_private(&bridge_fallback_path(), &format!("{url}\n{token}")) {
+                Ok(()) => Where::File,
+                Err(e) => {
+                    tracing::error!("could not store the Find My bridge token: {e}");
+                    Where::File
+                }
+            }
+        }
+    }
+}
+
+pub fn clear_bridge_fallback() {
+    let _ = std::fs::remove_file(bridge_fallback_path());
 }
 
 #[cfg(target_os = "linux")]
@@ -131,9 +173,8 @@ mod keyring {
     }
 }
 
-fn write_private(contents: &str) -> std::io::Result<()> {
+fn write_private(path: &std::path::Path, contents: &str) -> std::io::Result<()> {
     use std::io::Write;
-    let path = fallback_path();
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
@@ -145,5 +186,5 @@ fn write_private(contents: &str) -> std::io::Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    options.open(&path)?.write_all(contents.as_bytes())
+    options.open(path)?.write_all(contents.as_bytes())
 }

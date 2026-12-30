@@ -9,7 +9,7 @@ use crate::ui::findmy::{FindMy, FindMyEvent};
 use crate::ui::login::{Login, LoginEvent};
 use crate::ui::main_view::{MainEvent, MainView};
 use crate::ui::settings::{Settings, SettingsEvent};
-use bb_api::{ServerConfig, parse_server_url};
+use bb_api::{FindMyBridgeConfig, ServerConfig, parse_server_url};
 use bb_ui::{ActiveTheme, Preference, Theme, TypeStyled};
 use gpui_kit::component::window_border;
 use gpui_kit::*;
@@ -174,6 +174,7 @@ impl Workspace {
         let url = server.url.to_string();
         match Session::start(server, cx) {
             Ok(session) => {
+                self.attach_findmy_bridge(&session, cx);
                 shell::set_session(Some(session.clone()), cx);
                 self.show_main(session, window, cx);
             }
@@ -212,6 +213,43 @@ impl Workspace {
         self._subscriptions.push(sub);
         self.screen = Screen::Main(main);
         cx.notify();
+    }
+
+    fn attach_findmy_bridge(&self, session: &Entity<Session>, cx: &mut Context<Self>) {
+        let engine = session.read(cx).engine.clone();
+        if let (Ok(raw_url), Ok(token)) = (
+            std::env::var("BB_FINDMY_BRIDGE_URL"),
+            std::env::var("BB_FINDMY_BRIDGE_TOKEN"),
+        ) && let Ok(parsed) = parse_server_url(&raw_url)
+            && !token.trim().is_empty()
+        {
+            engine.set_findmy_bridge(Some(FindMyBridgeConfig::new(parsed, token)));
+            return;
+        }
+        let config = cx.global::<Shell>().config.clone();
+        let Some(raw_url) = config
+            .findmy_bridge_url
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+        else {
+            return;
+        };
+        let accept_invalid_certs = config.accept_invalid_certs;
+        let lookup = Runtime::handle(cx).spawn({
+            let raw_url = raw_url.clone();
+            async move { credentials::load_bridge(&raw_url).await }
+        });
+        cx.spawn(async move |_, _| {
+            if let Ok(Some(token)) = lookup.await
+                && !token.trim().is_empty()
+                && let Ok(parsed) = parse_server_url(&raw_url)
+            {
+                let mut cfg = FindMyBridgeConfig::new(parsed, token);
+                cfg.accept_invalid_certs = accept_invalid_certs;
+                engine.set_findmy_bridge(Some(cfg));
+            }
+        })
+        .detach();
     }
 }
 

@@ -24,6 +24,10 @@ pub struct Config {
     pub notification_sound: Option<String>,
     /// Red squiggles under misspelled words in the composer (default on).
     pub spell_check: Option<bool>,
+    /// Optional `FindMyBridge` sidecar URL (e.g.
+    /// `https://mac-mini.tail56f8c.ts.net/findmy`); its bearer token is stored
+    /// in the keyring (see `credentials`).
+    pub findmy_bridge_url: Option<String>,
 }
 
 pub fn config_dir() -> PathBuf {

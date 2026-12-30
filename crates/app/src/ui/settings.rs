@@ -2,10 +2,14 @@
 //! notifications (their sound, and a test), and appearance. Opened with Ctrl+, the sidebar's gear or
 //! the tray menu.
 
+use crate::credentials;
+use crate::runtime::Runtime;
 use crate::shell::{self, Shell};
 use crate::sound::Sound;
+use bb_api::{FindMyBridgeConfig, parse_server_url};
 use bb_ui::{ActiveTheme, Icon, Preference, Theme, icon};
 use gpui_kit::component::button::Button;
+use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::prelude::FluentBuilder;
@@ -29,6 +33,10 @@ pub struct Settings {
     test: Option<Test>,
     /// What became of the last custom sound picked.
     sound_note: Option<SharedString>,
+    bridge_url: Entity<InputState>,
+    bridge_token: Entity<InputState>,
+    bridge_note: Option<SharedString>,
+    bridge_busy: bool,
 }
 
 impl EventEmitter<SettingsEvent> for Settings {}
@@ -44,12 +52,102 @@ pub fn init(cx: &mut App) {
 }
 
 impl Settings {
-    pub fn new(_: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let saved_url = cx.global::<Shell>().config.findmy_bridge_url.clone();
+        let bridge_url = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("https://mac-mini.tail56f8c.ts.net/findmy")
+        });
+        if let Some(url) = &saved_url {
+            bridge_url.update(cx, |s, cx| s.set_value(url.clone(), window, cx));
+        }
+        let bridge_token = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Bearer token from bridge.token")
+                .masked(true)
+        });
+        if let Some(url) = saved_url {
+            let lookup = Runtime::handle(cx).spawn(async move { credentials::load_bridge(&url).await });
+            let token_input = bridge_token.clone();
+            cx.spawn_in(window, async move |_, cx| {
+                if let Ok(Some(token)) = lookup.await {
+                    let _ = token_input.update_in(cx, |s, window, cx| {
+                        s.set_value(token, window, cx);
+                    });
+                }
+            })
+            .detach();
+        }
         Self {
             focus: cx.focus_handle(),
             test: None,
             sound_note: None,
+            bridge_url,
+            bridge_token,
+            bridge_note: None,
+            bridge_busy: false,
         }
+    }
+
+    fn save_bridge(&mut self, cx: &mut Context<Self>) {
+        if self.bridge_busy {
+            return;
+        }
+        let raw_url = self.bridge_url.read(cx).value().trim().to_owned();
+        let token = self.bridge_token.read(cx).value().trim().to_owned();
+        if raw_url.is_empty() {
+            self.clear_bridge(cx);
+            return;
+        }
+        let parsed = match parse_server_url(&raw_url) {
+            Ok(url) => url,
+            Err(_) => {
+                self.bridge_note = Some("Enter a valid http:// or https:// URL.".into());
+                cx.notify();
+                return;
+            }
+        };
+        if token.is_empty() {
+            self.bridge_note = Some("Enter the bearer token from bridge.token on your Mac.".into());
+            cx.notify();
+            return;
+        }
+        let accept_invalid_certs = cx.global::<Shell>().config.accept_invalid_certs;
+        let canonical = raw_url.trim_end_matches('/').to_owned();
+        self.bridge_busy = true;
+        self.bridge_note = Some("Saving…".into());
+        cx.notify();
+
+        let save = Runtime::handle(cx).spawn({
+            let canonical = canonical.clone();
+            let token = token.clone();
+            async move { credentials::save_bridge(&canonical, &token).await }
+        });
+        cx.spawn(async move |this, cx| {
+            let _ = save.await;
+            let _ = this.update(cx, |this, cx| {
+                this.bridge_busy = false;
+                shell::update_config(cx, |c| c.findmy_bridge_url = Some(canonical.clone()));
+                if let Some(session) = shell::session(cx) {
+                    let mut cfg = FindMyBridgeConfig::new(parsed, token);
+                    cfg.accept_invalid_certs = accept_invalid_certs;
+                    session.read(cx).engine.set_findmy_bridge(Some(cfg));
+                }
+                this.bridge_note = Some("Saved. Fetching locations from Find My Bridge…".into());
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn clear_bridge(&mut self, cx: &mut Context<Self>) {
+        shell::update_config(cx, |c| c.findmy_bridge_url = None);
+        credentials::clear_bridge_fallback();
+        if let Some(session) = shell::session(cx) {
+            session.read(cx).engine.set_findmy_bridge(None);
+        }
+        self.bridge_note = Some("Find My Bridge disconnected.".into());
+        cx.notify();
     }
 
     fn close(&mut self, cx: &mut Context<Self>) {
@@ -304,6 +402,113 @@ impl Render for Settings {
             .child(segment("Light", Preference::Light))
             .child(segment("Dark", Preference::Dark));
 
+        let bridge_status: Option<SharedString> = if let Some(note) = &self.bridge_note {
+            Some(note.clone())
+        } else if let Some(session) = shell::session(cx) {
+            let fm = &session.read(cx).findmy;
+            if fm.bridge_configured {
+                if let Some(err) = &fm.bridge_error {
+                    Some(format!("Bridge error: {err}").into())
+                } else if fm.refreshing_bridge && !fm.bridge_loaded {
+                    Some("Connecting to Find My Bridge…".into())
+                } else if fm.bridge_loaded {
+                    let n = fm.bridge_people.len();
+                    Some(
+                        format!(
+                            "Connected ({n} {}).",
+                            if n == 1 { "person" } else { "people" }
+                        )
+                        .into(),
+                    )
+                } else {
+                    None
+                }
+            } else {
+                Some(
+                    "Optional sidecar on macOS 14+ (FindMyBridge) for live street/city locations \
+                     and map screenshots."
+                        .into(),
+                )
+            }
+        } else {
+            None
+        };
+
+        let bridge_section = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .py(px(10.))
+            .border_b_1()
+            .border_color(colors.separator)
+            .child(
+                div()
+                    .h(px(30.))
+                    .px(px(8.))
+                    .rounded(px(7.))
+                    .bg(colors.search_field)
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .flex_1()
+                            .child(Input::new(&self.bridge_url).appearance(false).text_size(m.body())),
+                    ),
+            )
+            .child(
+                div()
+                    .h(px(30.))
+                    .px(px(8.))
+                    .rounded(px(7.))
+                    .bg(colors.search_field)
+                    .flex()
+                    .items_center()
+                    .child(
+                        div().flex_1().child(
+                            Input::new(&self.bridge_token)
+                                .appearance(false)
+                                .text_size(m.body()),
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .id("save-bridge")
+                            .px(px(12.))
+                            .py(px(5.))
+                            .rounded(px(7.))
+                            .bg(colors.accent)
+                            .text_size(m.body())
+                            .text_color(gpui_kit::white())
+                            .cursor_pointer()
+                            .child(if self.bridge_busy { "Saving…" } else { "Save" })
+                            .on_click(cx.listener(|this, _, _, cx| this.save_bridge(cx))),
+                    )
+                    .when(config.findmy_bridge_url.is_some(), |d| {
+                        d.child(
+                            div()
+                                .id("clear-bridge")
+                                .px(px(12.))
+                                .py(px(5.))
+                                .rounded(px(7.))
+                                .bg(colors.field)
+                                .border_1()
+                                .border_color(colors.field_border)
+                                .text_size(m.body())
+                                .cursor_pointer()
+                                .hover(|d| d.bg(colors.sidebar_hover))
+                                .child("Disconnect")
+                                .on_click(cx.listener(|this, _, _, cx| this.clear_bridge(cx))),
+                        )
+                    }),
+            )
+            .children(bridge_status.map(caption));
+
         let panel = div()
             .id("settings-panel")
             .w(px(500.))
@@ -378,6 +583,8 @@ impl Render for Settings {
                 test_button.into_any_element(),
                 test_note,
             ))
+            .child(heading("FIND MY BRIDGE"))
+            .child(bridge_section)
             .child(heading("APPEARANCE"))
             .child(row("Theme", appearance.into_any_element(), None).border_b(px(0.)));
 

@@ -13,8 +13,8 @@ use crate::outbox::{self, Job, Outbound, Outcome};
 use crate::sync::{self, HISTORY_PAGE, Sync};
 use crate::tapback::Tapback;
 use bb_api::{
-    ApiError, Chat, Client, FindMyDevice, FindMyFriend, Message, ServerConfig, ServerInfo,
-    socket_password,
+    ApiError, BridgePerson, Chat, Client, FindMyBridgeClient, FindMyBridgeConfig, FindMyDevice,
+    FindMyFriend, Message, ServerConfig, ServerInfo, socket_password,
 };
 use bb_socket::{Backoff, Socket, SocketConfig, SocketError, SocketEvent};
 use bb_store::{
@@ -26,7 +26,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
 #[derive(Debug, thiserror::Error)]
@@ -67,6 +67,8 @@ pub struct Timings {
     pub notify_window: Duration,
     /// The first retry of a failed attachment download; later ones back off.
     pub download_retry: Duration,
+    /// How often to poll the optional `FindMyBridge` sidecar.
+    pub findmy_bridge_poll: Duration,
     pub socket_backoff: Backoff,
 }
 
@@ -84,6 +86,7 @@ impl Default for Timings {
             contacts_every: Duration::from_secs(6 * 60 * 60),
             notify_window: Duration::from_secs(15 * 60),
             download_retry: Duration::from_secs(2),
+            findmy_bridge_poll: Duration::from_secs(3 * 60),
             socket_backoff: Backoff::default(),
         }
     }
@@ -96,6 +99,8 @@ pub struct EngineConfig {
     pub timings: Timings,
     /// Where downloaded attachments are kept.
     pub attachments_dir: PathBuf,
+    /// Optional `FindMyBridge` sidecar for macOS 14+ live locations.
+    pub findmy_bridge: Option<FindMyBridgeConfig>,
 }
 
 impl EngineConfig {
@@ -106,6 +111,7 @@ impl EngineConfig {
             region: Region::from_locale(),
             timings: Timings::default(),
             attachments_dir: std::env::temp_dir().join("bluebubbles-attachments"),
+            findmy_bridge: None,
         }
     }
 }
@@ -236,6 +242,11 @@ enum Command {
     LoadFindMy,
     RefreshFindMyFriends,
     RefreshFindMyDevices,
+    ConfigureFindMyBridge(Option<FindMyBridgeConfig>),
+    FetchBridgeScreenshot {
+        name: String,
+        reply: oneshot::Sender<Result<Vec<u8>, ApiError>>,
+    },
     View {
         chat_id: Option<i64>,
         focused: bool,
@@ -272,6 +283,10 @@ pub(crate) enum Internal {
     },
     FindMyDevices {
         result: Result<Option<Vec<FindMyDevice>>, ApiError>,
+    },
+    FindMyBridge {
+        generation: u64,
+        result: Result<Vec<BridgePerson>, ApiError>,
     },
 }
 
@@ -314,6 +329,14 @@ impl Engine {
             .store
             .get_i64(LAST_ONLINE_KEY)?
             .unwrap_or_else(now_ms);
+        let bridge = config
+            .findmy_bridge
+            .as_ref()
+            .and_then(|cfg| FindMyBridgeClient::new(cfg).ok());
+        let findmy = FindMyState {
+            bridge_configured: bridge.is_some(),
+            ..Default::default()
+        };
         let mut core = Core {
             timings: config.timings,
             region: config.region,
@@ -344,10 +367,16 @@ impl Engine {
             loading_history: HashSet::new(),
             attachments_dir: config.attachments_dir,
             downloads: Downloads::default(),
-            findmy: FindMyState::default(),
+            findmy,
             findmy_friends_fetched: false,
+            bridge,
+            bridge_generation: 0,
+            last_bridge_poll: None,
         };
         core.restore_outbox()?;
+        if core.bridge.is_some() {
+            core.fetch_bridge_people(false);
+        }
         tokio::spawn(core.run(command_rx, socket_events, internal_rx));
         Ok((
             Self {
@@ -475,6 +504,23 @@ impl Engine {
         self.command(Command::RefreshFindMyDevices);
     }
 
+    /// Configures or clears the optional `FindMyBridge` sidecar live.
+    pub fn set_findmy_bridge(&self, config: Option<FindMyBridgeConfig>) {
+        self.command(Command::ConfigureFindMyBridge(config));
+    }
+
+    /// Fetches the latest Find My map screenshot bytes for `name` from the
+    /// configured `FindMyBridge` sidecar.
+    pub async fn bridge_screenshot(&self, name: &str) -> Result<Vec<u8>, ApiError> {
+        let (tx, rx) = oneshot::channel();
+        self.command(Command::FetchBridgeScreenshot {
+            name: name.to_owned(),
+            reply: tx,
+        });
+        rx.await
+            .unwrap_or_else(|_| Err(ApiError::Network("engine stopped".into())))
+    }
+
     /// What the user is looking at: incoming messages there are marked
     /// read and don't notify while the window is focused.
     pub fn view(&self, chat_id: Option<i64>, focused: bool) {
@@ -540,6 +586,9 @@ struct Core {
     downloads: Downloads,
     findmy: FindMyState,
     findmy_friends_fetched: bool,
+    bridge: Option<FindMyBridgeClient>,
+    bridge_generation: u64,
+    last_bridge_poll: Option<Instant>,
 }
 
 impl Core {
@@ -632,6 +681,18 @@ impl Core {
             Command::LoadFindMy => self.load_findmy(),
             Command::RefreshFindMyFriends => self.refresh_findmy_friends(),
             Command::RefreshFindMyDevices => self.refresh_findmy_devices(),
+            Command::ConfigureFindMyBridge(config) => self.configure_findmy_bridge(config),
+            Command::FetchBridgeScreenshot { name, reply } => {
+                let Some(bridge) = self.bridge.clone() else {
+                    let _ = reply.send(Err(ApiError::BadUrl(
+                        "Find My Bridge isn't configured".into(),
+                    )));
+                    return;
+                };
+                tokio::spawn(async move {
+                    let _ = reply.send(bridge.screenshot(&name).await);
+                });
+            }
             Command::View { chat_id, focused } => {
                 let was_focused = self.focused;
                 self.viewing = chat_id;
@@ -1196,20 +1257,81 @@ impl Core {
         if self.private_api() && !self.findmy.refreshing_friends {
             self.fetch_findmy_friends(false);
         }
+        if self.bridge.is_some() && !self.findmy.refreshing_bridge {
+            self.fetch_bridge_people(false);
+        }
         if !self.findmy.refreshing_devices {
             self.fetch_findmy_devices(false);
         }
     }
 
     fn refresh_findmy_friends(&mut self) {
+        if self.bridge.is_some() && !self.findmy.refreshing_bridge {
+            self.fetch_bridge_people(true);
+        }
         if !self.private_api() || self.findmy.refreshing_friends {
             return;
         }
         self.fetch_findmy_friends(true);
     }
 
+    fn configure_findmy_bridge(&mut self, config: Option<FindMyBridgeConfig>) {
+        self.bridge_generation = self.bridge_generation.wrapping_add(1);
+        self.last_bridge_poll = None;
+        self.findmy.bridge_people.clear();
+        self.findmy.bridge_loaded = false;
+        self.findmy.refreshing_bridge = false;
+        self.findmy.bridge_error = None;
+        match config {
+            Some(cfg) => match FindMyBridgeClient::new(&cfg) {
+                Ok(client) => {
+                    self.bridge = Some(client);
+                    self.findmy.bridge_configured = true;
+                    self.fetch_bridge_people(false);
+                }
+                Err(e) => {
+                    self.bridge = None;
+                    self.findmy.bridge_configured = false;
+                    self.findmy.bridge_error = Some(e.to_string());
+                    self.emit_findmy();
+                }
+            },
+            None => {
+                self.bridge = None;
+                self.findmy.bridge_configured = false;
+                self.emit_findmy();
+            }
+        }
+    }
+
+    fn fetch_bridge_people(&mut self, refresh: bool) {
+        let Some(bridge) = self.bridge.clone() else {
+            return;
+        };
+        let generation = self.bridge_generation;
+        self.last_bridge_poll = Some(Instant::now());
+        self.findmy.refreshing_bridge = true;
+        self.findmy.bridge_error = None;
+        self.emit_findmy();
+        let tx = self.internal.clone();
+        tokio::spawn(async move {
+            let result = if refresh {
+                bridge.refresh().await
+            } else {
+                bridge.people().await
+            };
+            let _ = tx.send(Internal::FindMyBridge { generation, result });
+        });
+    }
+
     fn refresh_findmy_devices(&mut self) {
-        if self.findmy.refreshing_devices {
+        let devices_unsupported = self
+            .status
+            .features
+            .macos
+            .is_some_and(|(major, _)| major >= 15)
+            && self.findmy.devices.is_none();
+        if devices_unsupported || self.findmy.refreshing_devices {
             return;
         }
         self.fetch_findmy_devices(true);
@@ -1655,6 +1777,24 @@ impl Core {
                 }
                 self.emit_findmy();
             }
+            Internal::FindMyBridge { generation, result } => {
+                if generation != self.bridge_generation {
+                    return;
+                }
+                self.findmy.refreshing_bridge = false;
+                match result {
+                    Ok(people) => {
+                        self.findmy.bridge_loaded = true;
+                        self.findmy.bridge_error = None;
+                        self.findmy.bridge_people = people;
+                    }
+                    Err(e) => {
+                        tracing::debug!("findmy bridge: {e}");
+                        self.findmy.bridge_error = Some(e.to_string());
+                    }
+                }
+                self.emit_findmy();
+            }
             Internal::History {
                 chat_id,
                 chat_guid,
@@ -1819,6 +1959,15 @@ impl Core {
 
         self.downloads.retry_due(now);
         self.start_downloads();
+
+        if self.bridge.is_some()
+            && !self.findmy.refreshing_bridge
+            && self
+                .last_bridge_poll
+                .is_none_or(|t| now.duration_since(t) >= self.timings.findmy_bridge_poll)
+        {
+            self.fetch_bridge_people(false);
+        }
 
         let expired: Vec<i64> = self
             .typing_in

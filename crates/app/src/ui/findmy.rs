@@ -1,14 +1,18 @@
 //! Find My: people sharing their location with you and your Find My devices
 //! and items, as reported by the BlueBubbles Server on your Mac.
 
+use crate::runtime::Runtime;
 use crate::session::{Session, SessionEvent};
+use crate::ui::media;
 use crate::ui::people::{self, Photos};
 use crate::ui::time;
-use bb_api::{FindMyDevice, FindMyFriend};
+use bb_api::{BridgePerson, FindMyDevice, FindMyFriend};
 use bb_core::{Names, findmy};
-use bb_ui::{ActiveTheme, Avatar, Icon, icon};
+use bb_ui::{ActiveTheme, Avatar, Face, Icon, icon};
 use gpui_kit::prelude::FluentBuilder;
 use gpui_kit::*;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 actions!(findmy, [CloseFindMy]);
 
@@ -29,6 +33,9 @@ pub struct FindMy {
     names: Names,
     photos: Photos,
     copied: Option<String>,
+    /// Cached Find My map screenshots keyed by `(person_name, screenshot_at_ms)`.
+    shots: HashMap<(String, Option<i64>), Option<Arc<RenderImage>>>,
+    loading_shots: HashSet<(String, Option<i64>)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -50,6 +57,7 @@ impl FindMy {
             match event {
                 SessionEvent::FindMy => {
                     this.load_names(cx);
+                    this.load_screenshots(cx);
                     cx.notify();
                 }
                 SessionEvent::ContactsChanged => {
@@ -68,10 +76,48 @@ impl FindMy {
             names: Names::default(),
             photos: Photos::default(),
             copied: None,
+            shots: HashMap::new(),
+            loading_shots: HashSet::new(),
             _subscriptions: subscriptions,
         };
         this.load_names(cx);
+        this.load_screenshots(cx);
         this
+    }
+
+    fn load_screenshots(&mut self, cx: &mut Context<Self>) {
+        let session = self.session.read(cx);
+        if !session.findmy.bridge_configured {
+            return;
+        }
+        let engine = session.engine.clone();
+        let needed: Vec<(String, Option<i64>)> = session
+            .findmy
+            .bridge_people
+            .iter()
+            .filter(|p| p.has_screenshot)
+            .map(|p| (p.name.clone(), p.screenshot_at_ms))
+            .filter(|k| !self.shots.contains_key(k) && !self.loading_shots.contains(k))
+            .collect();
+        for key in needed {
+            self.loading_shots.insert(key.clone());
+            let engine = engine.clone();
+            let name = key.0.clone();
+            let fetch = Runtime::handle(cx).spawn(async move { engine.bridge_screenshot(&name).await });
+            cx.spawn(async move |this, cx| {
+                let bytes = fetch.await.ok().and_then(|r| r.ok());
+                let decoded = match bytes {
+                    Some(b) => cx.background_spawn(async move { media::from_bytes(&b) }).await,
+                    None => None,
+                };
+                let _ = this.update(cx, |this, cx| {
+                    this.loading_shots.remove(&key);
+                    this.shots.insert(key, decoded);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
     }
 
     fn close(&mut self, cx: &mut Context<Self>) {
@@ -259,6 +305,191 @@ impl FindMy {
         row.into_any_element()
     }
 
+    fn bridge_person_row(
+        &self,
+        ix: usize,
+        person: &BridgePerson,
+        now: &chrono::DateTime<chrono::Local>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let colors = *cx.colors();
+        let m = cx.theme().metrics();
+        let place = match (person.label.as_deref(), person.location.as_deref()) {
+            (Some(label), Some(loc)) if !label.eq_ignore_ascii_case(loc) => {
+                format!("{label} · {loc}")
+            }
+            _ => person
+                .place()
+                .map(str::to_owned)
+                .unwrap_or_else(|| "No location found".into()),
+        };
+        let meta = if person.lost {
+            match person.age_text.as_deref() {
+                Some(age) => Some(format!("Stale · {age}")),
+                None => Some("Location unavailable".to_owned()),
+            }
+        } else if person.is_live() {
+            Some("Live".to_owned())
+        } else if let Some(age) = person.age_text.as_deref() {
+            Some(age.to_owned())
+        } else {
+            person
+                .effective_timestamp_ms()
+                .filter(|&ts| ts > 0)
+                .map(|ts| time::receipt("Updated", &time::local(ts), now))
+        };
+        let copy_key = format!("bridge-{ix}");
+        let copied = self.copied.as_deref() == Some(copy_key.as_str());
+        let copy_val = person
+            .location
+            .clone()
+            .or_else(|| person.display_location.clone());
+        let maps_url = person.maps_query().map(findmy::maps_search_url);
+        let group: SharedString = format!("findmy-bridge-{ix}").into();
+        let shot_key = (person.name.clone(), person.screenshot_at_ms);
+        let shot = self.shots.get(&shot_key).cloned().flatten();
+
+        let initials: String = person
+            .name
+            .split_whitespace()
+            .filter_map(|w| w.chars().next())
+            .take(2)
+            .collect::<String>()
+            .to_uppercase();
+        let face = if initials.is_empty() {
+            Face::Glyph
+        } else {
+            Face::Initials(initials.into())
+        };
+
+        let mut header = div()
+            .id(("findmy-bridge", ix))
+            .group(group.clone())
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .px(px(10.))
+            .py(px(8.))
+            .rounded(px(8.))
+            .when(maps_url.is_some(), |d| {
+                d.cursor_pointer().hover(|s| s.bg(colors.sidebar_hover))
+            })
+            .child(Avatar::new(face, px(36.)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(
+                                div()
+                                    .text_size(m.body())
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .truncate()
+                                    .child(person.name.clone()),
+                            )
+                            .when(person.is_live(), |d| {
+                                d.child(div().size(px(7.)).rounded_full().bg(colors.sms))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_size(m.small())
+                            .text_color(colors.text_secondary)
+                            .truncate()
+                            .child(place),
+                    )
+                    .when_some(meta, |d, meta| {
+                        d.child(
+                            div()
+                                .text_size(m.caption())
+                                .text_color(if person.lost {
+                                    colors.error
+                                } else if person.is_live() {
+                                    colors.sms
+                                } else {
+                                    colors.text_tertiary
+                                })
+                                .child(meta),
+                        )
+                    }),
+            );
+
+        if let Some(copy_val) = copy_val {
+            header = header.child(
+                div()
+                    .id(("copy-bridge", ix))
+                    .flex_none()
+                    .px(px(6.))
+                    .py(px(3.))
+                    .rounded(px(5.))
+                    .text_size(m.caption())
+                    .text_color(if copied {
+                        colors.text_secondary
+                    } else {
+                        gpui_kit::transparent_black()
+                    })
+                    .group_hover(group, move |s| s.text_color(colors.text_secondary))
+                    .hover(|s| s.bg(colors.field))
+                    .cursor_pointer()
+                    .child(if copied { "Copied" } else { "Copy" })
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.copy_text(copy_key.clone(), copy_val.clone(), cx);
+                    })),
+            );
+        }
+
+        if let Some(url) = maps_url.clone() {
+            header = header
+                .child(
+                    div()
+                        .flex_none()
+                        .text_size(m.caption())
+                        .text_color(colors.accent)
+                        .child("Maps"),
+                )
+                .on_click(move |_, _, cx| cx.open_url(&url));
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(header)
+            .when_some(shot, |d, image| {
+                let click_url = maps_url.clone();
+                d.child(
+                    div()
+                        .id(("findmy-shot", ix))
+                        .mx(px(10.))
+                        .mb(px(6.))
+                        .rounded(px(10.))
+                        .overflow_hidden()
+                        .border_1()
+                        .border_color(colors.separator)
+                        .when(click_url.is_some(), |d| d.cursor_pointer())
+                        .child(
+                            img(image)
+                                .w_full()
+                                .h(px(220.))
+                                .object_fit(ObjectFit::Cover),
+                        )
+                        .when_some(click_url, |d, url| {
+                            d.on_click(move |_, _, cx| cx.open_url(&url))
+                        }),
+                )
+            })
+            .into_any_element()
+    }
+
     fn device_row(
         &self,
         ix: usize,
@@ -380,15 +611,22 @@ impl Render for FindMy {
         let session = self.session.read(cx);
         let state = session.findmy.clone();
         let private_api = session.status.features.private_api;
+        let macos = session.status.features.macos;
+        let friends_unsupported_os = macos.is_some_and(|(major, _)| major >= 14);
+        let devices_unsupported_os = macos.is_some_and(|(major, _)| major >= 15);
         let now = chrono::Local::now();
 
         let refreshing = match self.tab {
-            Tab::People => state.refreshing_friends,
+            Tab::People => state.refreshing_friends || state.refreshing_bridge,
             Tab::Devices => state.refreshing_devices,
         };
         let can_refresh = match self.tab {
-            Tab::People => private_api && !refreshing,
-            Tab::Devices => !refreshing,
+            Tab::People => {
+                !refreshing
+                    && (state.bridge_configured
+                        || (private_api && !(friends_unsupported_os && state.friends.is_empty())))
+            }
+            Tab::Devices => !refreshing && !(devices_unsupported_os && state.devices.is_none()),
         };
 
         let segment = |label: &'static str, tab: Tab| {
@@ -435,28 +673,18 @@ impl Render for FindMy {
 
         let body: AnyElement = match self.tab {
             Tab::People => {
-                if !private_api {
-                    empty("Find My Friends needs the BlueBubbles Server's Private API.")
-                } else if !state.friends_loaded && state.refreshing_friends {
-                    empty("Loading Find My Friends…")
-                } else if state.friends.is_empty() {
-                    if let Some(err) = &state.friends_error {
-                        div()
-                            .py(px(24.))
-                            .px(px(12.))
-                            .text_center()
-                            .text_size(m.small())
-                            .text_color(colors.error)
-                            .child(format!("Couldn't load Find My Friends: {err}"))
-                            .into_any_element()
-                    } else {
-                        empty("No friends are sharing their location, or Find My hasn't refreshed yet. Click Refresh to check.")
-                    }
-                } else {
+                if !state.bridge_people.is_empty() || !state.friends.is_empty() {
                     div()
                         .flex()
                         .flex_col()
                         .gap(px(2.))
+                        .children(
+                            state
+                                .bridge_people
+                                .iter()
+                                .enumerate()
+                                .map(|(ix, p)| self.bridge_person_row(ix, p, &now, cx)),
+                        )
                         .children(
                             state
                                 .friends
@@ -465,12 +693,49 @@ impl Render for FindMy {
                                 .map(|(ix, f)| self.friend_row(ix, f, &now, cx)),
                         )
                         .into_any_element()
+                } else if state.bridge_configured {
+                    if !state.bridge_loaded && state.refreshing_bridge {
+                        empty("Loading locations from Find My Bridge…")
+                    } else if let Some(err) = &state.bridge_error {
+                        div()
+                            .py(px(24.))
+                            .px(px(12.))
+                            .text_center()
+                            .text_size(m.small())
+                            .text_color(colors.error)
+                            .child(format!("Couldn't reach Find My Bridge: {err}"))
+                            .into_any_element()
+                    } else {
+                        empty("No sightings logged yet. Click Refresh to poll Find My on your Mac.")
+                    }
+                } else if friends_unsupported_os {
+                    empty(
+                        "Live Find My Friends isn't available from BlueBubbles Server on macOS 14 \
+                         (Sonoma) and later. Configure Find My Bridge in Settings for live \
+                         locations, or use shared location pins in chats.",
+                    )
+                } else if !private_api {
+                    empty("Find My Friends needs the BlueBubbles Server's Private API.")
+                } else if !state.friends_loaded && state.refreshing_friends {
+                    empty("Loading Find My Friends…")
+                } else if let Some(err) = &state.friends_error {
+                    div()
+                        .py(px(24.))
+                        .px(px(12.))
+                        .text_center()
+                        .text_size(m.small())
+                        .text_color(colors.error)
+                        .child(format!("Couldn't load Find My Friends: {err}"))
+                        .into_any_element()
+                } else {
+                    empty(
+                        "No friends are sharing their location, or Find My hasn't refreshed yet. \
+                         Click Refresh to check.",
+                    )
                 }
             }
             Tab::Devices => {
-                if !state.devices_loaded && state.refreshing_devices {
-                    empty("Loading Find My Devices…")
-                } else if let Some(devices) = &state.devices {
+                if let Some(devices) = &state.devices {
                     if devices.is_empty() {
                         empty("No Find My devices or items found.")
                     } else {
@@ -486,6 +751,13 @@ impl Render for FindMy {
                             )
                             .into_any_element()
                     }
+                } else if devices_unsupported_os {
+                    empty(
+                        "Find My Devices aren't available from this Mac. On macOS 15 (Sequoia) \
+                         and later, Apple encrypts the local Find My cache files.",
+                    )
+                } else if !state.devices_loaded && state.refreshing_devices {
+                    empty("Loading Find My Devices…")
                 } else if let Some(err) = &state.devices_error {
                     div()
                         .py(px(24.))
@@ -497,8 +769,8 @@ impl Render for FindMy {
                         .into_any_element()
                 } else {
                     empty(
-                        "Find My Devices aren't available from this Mac. On macOS Sequoia and \
-                         later, Apple encrypts the local device cache; People still works.",
+                        "Find My Devices aren't available from this Mac. On macOS 15 (Sequoia) \
+                         and later, Apple encrypts the local device cache.",
                     )
                 }
             }

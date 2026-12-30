@@ -673,10 +673,12 @@ dependencies = [
 name = "bb-core"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "bb-api",
  "bb-mock",
  "bb-socket",
  "bb-store",
+ "flate2",
  "image",
  "phonenumber",
  "serde",

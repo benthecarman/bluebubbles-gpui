@@ -7,16 +7,21 @@
 //! Payment" for Apple Cash).
 
 use crate::rich_link::resolve;
+use base64::Engine as _;
+use flate2::read::{DeflateDecoder, ZlibDecoder};
 use serde_json::Value;
+use std::io::Read;
 
 /// The `balloonBundleId` prefix of messages from iMessage apps; the
 /// app's own id follows the last colon.
 pub const APP_BALLOON: &str = "com.apple.messages.MSMessageExtensionBalloonPlugin";
 const APPLE_CASH: &str = "com.apple.PassbookUIService.PeerPaymentMessagesExtension";
+const FIND_MY: &str = "com.apple.findmy.FindMyMessagesApp";
 
 /// Apps without a payload to name them.
 const KNOWN: &[(&str, &str)] = &[
     (APPLE_CASH, "Apple Cash"),
+    (FIND_MY, "Find My"),
     ("com.gamerdelights.gamepigeon.ext", "GamePigeon"),
     (
         "com.nearfuturespecialists.imessagepoll.MessagesExtension",
@@ -31,20 +36,28 @@ const KNOWN: &[(&str, &str)] = &[
     ("com.apple.DigitalTouchBalloonProvider", "Digital Touch"),
 ];
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct AppMessage {
     /// "Apple Cash", "GamePigeon".
     pub app: String,
     pub kind: AppKind,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum AppKind {
     /// Money sent or asked for: the amount ("$20.00") and what it is
     /// ("Payment", "Request").
     Payment {
         amount: Option<String>,
         label: Option<String>,
+    },
+    /// A Find My location-sharing balloon (`com.apple.findmy.FindMyMessagesApp`).
+    /// Its `URL` carries a deflated JSON snapshot with the share duration and
+    /// initial coordinates (static snapshot from when sharing started).
+    LocationShare {
+        label: String,
+        duration: Option<String>,
+        coords: Option<(f64, f64)>,
     },
     /// Any other app: its caption and a second line, where it gave them.
     Other {
@@ -61,6 +74,12 @@ impl AppMessage {
                 (Some(a), Some(l)) => Some(format!("{a} {l}")),
                 (a, l) => a.clone().or_else(|| l.clone()),
             },
+            AppKind::LocationShare {
+                label, duration, ..
+            } => Some(match duration {
+                Some(d) => format!("{label} ({d})"),
+                None => label.clone(),
+            }),
             AppKind::Other { caption, detail } => caption.clone().or_else(|| detail.clone()),
         };
         match detail {
@@ -97,6 +116,19 @@ pub fn parse(balloon: Option<&str>, payload: Option<&Value>) -> Option<AppMessag
             None => (None, None),
         };
         AppKind::Payment { amount, label }
+    } else if id == FIND_MY {
+        let (duration, coords) = field("URL")
+            .as_deref()
+            .map(parse_findmy_url)
+            .unwrap_or((None, None));
+        let label = caption
+            .or_else(|| field("ldtext"))
+            .unwrap_or_else(|| "Shared Location".into());
+        AppKind::LocationShare {
+            label,
+            duration,
+            coords,
+        }
     } else {
         AppKind::Other {
             detail: subcaption
@@ -171,10 +203,91 @@ fn collect(objects: &[Value], dict: &Value, out: &mut Vec<(String, String)>, dep
             Value::String(s) if !s.trim().is_empty() => {
                 out.push((k.to_owned(), s.trim().to_owned()))
             }
-            Value::Object(_) if depth == 0 => collect(objects, v, out, depth + 1),
+            Value::Object(_) => {
+                if let Some(rel) = v
+                    .get("NS.relative")
+                    .and_then(|inner| resolve(objects, inner))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    out.push((k.to_owned(), rel.to_owned()));
+                } else if depth == 0 {
+                    collect(objects, v, out, depth + 1);
+                }
+            }
             _ => {}
         }
     }
+}
+
+/// Decodes the `FindMyMessagePayloadZippedDataKey` query param inside a
+/// `FindMyMessagesApp` balloon URL (base64 of raw-deflate JSON) to extract
+/// share duration and initial coordinates.
+fn parse_findmy_url(raw_url: &str) -> (Option<String>, Option<(f64, f64)>) {
+    let query = raw_url
+        .split_once('?')
+        .map(|(_, q)| q)
+        .unwrap_or(raw_url);
+    let Some(zipped) = url::form_urlencoded::parse(query.as_bytes())
+        .find(|(k, _)| k == "FindMyMessagePayloadZippedDataKey")
+        .map(|(_, v)| v.into_owned())
+    else {
+        return (None, None);
+    };
+    // `form_urlencoded` turns unescaped `+` into space, so map spaces back to
+    // `+` before stripping whitespace or padding.
+    let normalized: String = zipped
+        .chars()
+        .map(|c| match c {
+            ' ' | '-' => '+',
+            '_' => '/',
+            other => other,
+        })
+        .filter(|c| !c.is_ascii_whitespace() && *c != '=')
+        .collect();
+    let Ok(compressed) = base64::engine::general_purpose::STANDARD_NO_PAD.decode(&normalized) else {
+        return (None, None);
+    };
+    let mut bytes = Vec::new();
+    let ok = DeflateDecoder::new(compressed.as_slice())
+        .read_to_end(&mut bytes)
+        .is_ok()
+        && !bytes.is_empty();
+    if !ok {
+        bytes.clear();
+        if ZlibDecoder::new(compressed.as_slice())
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
+            return (None, None);
+        }
+    }
+    let Ok(payload) = serde_json::from_slice::<Value>(&bytes) else {
+        return (None, None);
+    };
+    let coords = payload.get("initialLocation").and_then(|loc| {
+        let lat = loc.get("latitude")?.as_f64()?;
+        let lng = loc.get("longitude")?.as_f64()?;
+        (lat.is_finite() && lng.is_finite() && !(lat == 0.0 && lng == 0.0)).then_some((lat, lng))
+    });
+    let duration = payload
+        .get("kind")
+        .and_then(|k| k.get("share"))
+        .and_then(|s| s.get("duration"))
+        .and_then(Value::as_object)
+        .and_then(|d| {
+            if d.contains_key("indefinitely") {
+                Some("Sharing indefinitely".to_owned())
+            } else if d.contains_key("oneHour") {
+                Some("Sharing for 1 hour".to_owned())
+            } else if d.contains_key("endOfDay") {
+                Some("Sharing until end of day".to_owned())
+            } else {
+                None
+            }
+        });
+    (duration, coords)
 }
 
 #[cfg(test)]
@@ -262,5 +375,71 @@ mod tests {
         );
         assert!(parse(Some("com.apple.messages.URLBalloonProvider"), None).is_none());
         assert!(parse(None, None).is_none());
+    }
+
+    #[test]
+    fn parses_findmy_location_share_balloon() {
+        use flate2::Compression;
+        use flate2::write::DeflateEncoder;
+        use std::io::Write;
+
+        let inner = json!({
+            "kind": {
+                "share": {
+                    "duration": { "indefinitely": {} },
+                    "isFromRequest": false
+                }
+            },
+            "initialLocation": {
+                "latitude": 30.2672,
+                "longitude": -97.7431
+            }
+        });
+        let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(inner.to_string().as_bytes()).unwrap();
+        let zipped = base64::engine::general_purpose::STANDARD.encode(enc.finish().unwrap());
+        let url_str = format!(
+            "?FindMyMessagePayloadVersionKey=1&FindMyMessagePayloadZippedDataKey={zipped}"
+        );
+
+        let payload = json!([{
+            "$top": {"root": {"UID": 1}},
+            "$objects": [
+                "$null",
+                {
+                    "NS.keys": [{"UID": 2}, {"UID": 3}, {"UID": 4}],
+                    "NS.objects": [{"UID": 5}, {"UID": 6}, {"UID": 7}]
+                },
+                "an",
+                "ldtext",
+                "URL",
+                "Find\u{a0}My",
+                "Started Sharing Location",
+                {"NS.relative": {"UID": 8}, "NS.base": {"UID": 0}},
+                url_str
+            ]
+        }]);
+        let balloon =
+            "com.apple.messages.MSMessageExtensionBalloonPlugin:0000000000:com.apple.findmy.FindMyMessagesApp";
+        let app = parse(Some(balloon), Some(&payload)).unwrap();
+        assert_eq!(app.app, "Find My");
+        match &app.kind {
+            AppKind::LocationShare {
+                label,
+                duration,
+                coords,
+            } => {
+                assert_eq!(label, "Started Sharing Location");
+                assert_eq!(duration.as_deref(), Some("Sharing indefinitely"));
+                let (lat, lng) = coords.unwrap();
+                assert!((lat - 30.2672).abs() < 1e-6);
+                assert!((lng + 97.7431).abs() < 1e-6);
+            }
+            other => panic!("expected LocationShare, got {other:?}"),
+        }
+        assert_eq!(
+            app.summary(),
+            "Find My: Started Sharing Location (Sharing indefinitely)"
+        );
     }
 }

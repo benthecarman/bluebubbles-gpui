@@ -128,7 +128,7 @@ pub enum ApiError {
 }
 
 impl ApiError {
-    fn from_reqwest(e: reqwest::Error) -> Self {
+    pub(crate) fn from_reqwest(e: reqwest::Error) -> Self {
         let e = e.without_url();
         if e.is_timeout() {
             ApiError::Timeout

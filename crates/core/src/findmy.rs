@@ -2,7 +2,7 @@
 //! (`.loc.vcf`) parsing.
 
 use crate::address::{self, Region};
-use bb_api::{FindMyDevice, FindMyFriend};
+use bb_api::{BridgePerson, FindMyDevice, FindMyFriend};
 
 /// Cached Find My locations for the current server session.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -17,6 +17,12 @@ pub struct FindMyState {
     pub refreshing_devices: bool,
     pub friends_error: Option<String>,
     pub devices_error: Option<String>,
+    /// Optional `FindMyBridge` sidecar (reads `FindMyLogger` on macOS 14+).
+    pub bridge_configured: bool,
+    pub bridge_people: Vec<BridgePerson>,
+    pub bridge_loaded: bool,
+    pub refreshing_bridge: bool,
+    pub bridge_error: Option<String>,
 }
 
 impl FindMyState {
@@ -26,6 +32,34 @@ impl FindMyState {
         self.friends
             .iter()
             .find(|f| f.address().and_then(|a| friend_key(a, region)).as_deref() == Some(&key))
+    }
+
+    /// Looks up a person from the optional `FindMyBridge` sidecar by their
+    /// display name (exact match on full name, else unambiguous first-name
+    /// match).
+    pub fn bridge_person_for_name(&self, full_name: &str, short_name: &str) -> Option<&BridgePerson> {
+        let full = normalize_name(full_name);
+        if !full.is_empty()
+            && let Some(p) = self
+                .bridge_people
+                .iter()
+                .find(|p| normalize_name(&p.name) == full)
+        {
+            return Some(p);
+        }
+        let short = normalize_name(short_name);
+        if short.is_empty() {
+            return None;
+        }
+        let matches: Vec<&BridgePerson> = self
+            .bridge_people
+            .iter()
+            .filter(|p| {
+                let norm = normalize_name(&p.name);
+                norm == short || norm.split_whitespace().next() == Some(short.as_str())
+            })
+            .collect();
+        (matches.len() == 1).then(|| matches[0])
     }
 
     /// Merges one friend location update using the same precedence as
@@ -109,9 +143,22 @@ fn status_rank(status: Option<&str>) -> u8 {
     }
 }
 
+fn normalize_name(s: &str) -> String {
+    s.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
 /// A URL that opens `(lat, lng)` in Maps in the default browser.
 pub fn maps_url(lat: f64, lng: f64) -> String {
     format!("https://maps.google.com/?q={lat:.6},{lng:.6}")
+}
+
+/// A URL that searches for a street or city address in Maps.
+pub fn maps_search_url(query: &str) -> String {
+    let encoded: String = url::form_urlencoded::byte_serialize(query.as_bytes()).collect();
+    format!("https://maps.google.com/?q={encoded}")
 }
 
 /// A location pin shared in a message via an Apple `.loc.vcf` vCard attachment.
@@ -277,5 +324,51 @@ END:VCARD\r\n";
         let pin2 = parse_vlocation(geo).unwrap();
         assert_eq!(pin2.name.as_deref(), Some("Coffee Shop"));
         assert!((pin2.lat - 30.2672).abs() < 1e-6);
+    }
+
+    #[test]
+    fn matches_bridge_people_by_full_or_unique_first_name() {
+        let state = FindMyState {
+            bridge_configured: true,
+            bridge_people: vec![
+                BridgePerson {
+                    name: "Jane Doe".into(),
+                    location: Some("123 Main St, Austin".into()),
+                    ..Default::default()
+                },
+                BridgePerson {
+                    name: "Alex Smith".into(),
+                    location: Some("Downtown".into()),
+                    ..Default::default()
+                },
+                BridgePerson {
+                    name: "Alex Jones".into(),
+                    location: Some("Airport".into()),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            state
+                .bridge_person_for_name("jane  doe", "Jane")
+                .unwrap()
+                .name,
+            "Jane Doe"
+        );
+        // Unambiguous first name matches.
+        assert_eq!(
+            state
+                .bridge_person_for_name("Jane Roe", "Jane")
+                .unwrap()
+                .name,
+            "Jane Doe"
+        );
+        // Ambiguous first name does not guess.
+        assert!(state.bridge_person_for_name("Alex Lee", "Alex").is_none());
+        assert_eq!(
+            maps_search_url("123 Main St, Austin"),
+            "https://maps.google.com/?q=123+Main+St%2C+Austin"
+        );
     }
 }

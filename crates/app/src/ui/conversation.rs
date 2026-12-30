@@ -8,6 +8,7 @@
 //! the system's app for them.
 
 use super::message_text::MessageText;
+use crate::runtime::Runtime;
 use crate::session::{Session, SessionEvent};
 use crate::ui::composer::{Composer, ReplyTo};
 use crate::ui::media;
@@ -98,6 +99,9 @@ pub struct Conversation {
     details_focus: FocusHandle,
     /// The address last copied from the details, to say so.
     copied: Option<String>,
+    /// Cached Find My map screenshots from the bridge, keyed by `(name, screenshot_at_ms)`.
+    bridge_shots: HashMap<(String, Option<i64>), Option<Arc<RenderImage>>>,
+    loading_bridge_shots: HashSet<(String, Option<i64>)>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -134,8 +138,9 @@ impl Conversation {
                 SessionEvent::Typing { chat_id } if *chat_id == this.chat_id => this.rebuild(cx),
                 SessionEvent::FindMy => {
                     if this.details {
-                        cx.notify();
+                        this.load_bridge_screenshots(cx);
                     }
+                    cx.notify();
                 }
                 SessionEvent::HistoryFailed { chat_id } if *chat_id == this.chat_id => {
                     this.wants_older = false;
@@ -193,6 +198,8 @@ impl Conversation {
             details: false,
             details_focus: cx.focus_handle(),
             copied: None,
+            bridge_shots: HashMap::new(),
+            loading_bridge_shots: HashSet::new(),
             _subscriptions: subscriptions,
         };
         this.reload(window, cx);
@@ -568,8 +575,54 @@ impl Conversation {
         } else {
             self.details = true;
             self.copied = None;
+            self.load_bridge_screenshots(cx);
             self.details_focus.focus(window, cx);
             cx.notify();
+        }
+    }
+
+    fn load_bridge_screenshots(&mut self, cx: &mut Context<Self>) {
+        let Some(chat) = &self.chat else {
+            return;
+        };
+        let session = self.session.read(cx);
+        if !session.findmy.bridge_configured {
+            return;
+        }
+        let engine = session.engine.clone();
+        let needed: Vec<(String, Option<i64>)> = chat
+            .participants
+            .iter()
+            .filter_map(|addr| {
+                let p = session
+                    .findmy
+                    .bridge_person_for_name(&self.names.full(addr), &self.names.short(addr))?;
+                p.has_screenshot
+                    .then(|| (p.name.clone(), p.screenshot_at_ms))
+            })
+            .filter(|k| {
+                !self.bridge_shots.contains_key(k) && !self.loading_bridge_shots.contains(k)
+            })
+            .collect();
+        for key in needed {
+            self.loading_bridge_shots.insert(key.clone());
+            let engine = engine.clone();
+            let name = key.0.clone();
+            let fetch =
+                Runtime::handle(cx).spawn(async move { engine.bridge_screenshot(&name).await });
+            cx.spawn(async move |this, cx| {
+                let bytes = fetch.await.ok().and_then(|r| r.ok());
+                let decoded = match bytes {
+                    Some(b) => cx.background_spawn(async move { media::from_bytes(&b) }).await,
+                    None => None,
+                };
+                let _ = this.update(cx, |this, cx| {
+                    this.loading_bridge_shots.remove(&key);
+                    this.bridge_shots.insert(key, decoded);
+                    cx.notify();
+                });
+            })
+            .detach();
         }
     }
 
@@ -671,50 +724,95 @@ impl Conversation {
         let region = session.region;
         let findmy_state = session.findmy.clone();
         let private_api = session.status.features.private_api;
+        let can_refresh_location = private_api || findmy_state.bridge_configured;
         let now = chrono::Local::now();
-        let shared_locations: Vec<_> = chat
+        struct DetailLoc {
+            who: String,
+            place: String,
+            meta: Option<String>,
+            live: bool,
+            stale: bool,
+            maps_url: Option<String>,
+            shot: Option<Arc<RenderImage>>,
+        }
+        let shared_locations: Vec<DetailLoc> = chat
             .participants
             .iter()
             .filter_map(|addr| {
+                if let Some(p) = findmy_state
+                    .bridge_person_for_name(&self.names.full(addr), &self.names.short(addr))
+                {
+                    let place = match (p.label.as_deref(), p.location.as_deref()) {
+                        (Some(label), Some(loc)) if !label.eq_ignore_ascii_case(loc) => {
+                            format!("{label} · {loc}")
+                        }
+                        _ => p.place()?.to_owned(),
+                    };
+                    let meta = if p.lost {
+                        Some(match p.age_text.as_deref() {
+                            Some(age) => format!("Stale · {age}"),
+                            None => "Location stale".to_owned(),
+                        })
+                    } else if p.is_live() {
+                        Some("Live".to_owned())
+                    } else if let Some(age) = p.age_text.as_deref() {
+                        Some(age.to_owned())
+                    } else {
+                        p.effective_timestamp_ms()
+                            .filter(|&ts| ts > 0)
+                            .map(|ts| time::receipt("Updated", &time::local(ts), &now))
+                    };
+                    let shot = self
+                        .bridge_shots
+                        .get(&(p.name.clone(), p.screenshot_at_ms))
+                        .cloned()
+                        .flatten();
+                    return Some(DetailLoc {
+                        who: self.names.short(addr),
+                        place,
+                        meta,
+                        live: p.is_live(),
+                        stale: p.lost,
+                        maps_url: p.maps_query().map(findmy::maps_search_url),
+                        shot,
+                    });
+                }
                 let friend = findmy_state.friend_for(addr, region)?;
-                let coords = friend.lat_lng()?;
-                Some((
-                    self.names.short(addr),
+                let coords = friend.lat_lng();
+                let place = friend
+                    .display_location()
+                    .or_else(|| coords.map(|(lat, lng)| format!("{lat:.4}, {lng:.4}")))?;
+                let meta = if friend.is_locating_in_progress {
+                    Some("Locating…".to_owned())
+                } else if friend.is_live() {
+                    Some("Live".to_owned())
+                } else {
                     friend
-                        .display_location()
-                        .unwrap_or_else(|| format!("{:.4}, {:.4}", coords.0, coords.1)),
-                    friend.is_live(),
-                    friend.is_locating_in_progress,
-                    friend.last_updated,
-                    coords,
-                ))
+                        .last_updated
+                        .filter(|&ts| ts > 0)
+                        .map(|ts| time::receipt("Updated", &time::local(ts), &now))
+                };
+                Some(DetailLoc {
+                    who: self.names.short(addr),
+                    place,
+                    meta,
+                    live: friend.is_live(),
+                    stale: false,
+                    maps_url: coords.map(|(lat, lng)| findmy::maps_url(lat, lng)),
+                    shot: None,
+                })
             })
             .collect();
         let show_location_section = !shared_locations.is_empty();
 
-        let location_row = |ix: usize,
-                            who: String,
-                            place: String,
-                            live: bool,
-                            locating: bool,
-                            updated: Option<i64>,
-                            coords: (f64, f64)| {
-            let meta = if locating {
-                Some("Locating…".to_owned())
-            } else if live {
-                Some("Live".to_owned())
-            } else {
-                updated
-                    .filter(|&ts| ts > 0)
-                    .map(|ts| time::receipt("Updated", &time::local(ts), &now))
-            };
+        let location_row = |ix: usize, loc: DetailLoc| {
             let title = if chat.is_group() {
-                format!("{who} · {place}")
+                format!("{} · {}", loc.who, loc.place)
             } else {
-                place
+                loc.place
             };
-            let url = findmy::maps_url(coords.0, coords.1);
-            div()
+            let url = loc.maps_url.clone();
+            let row = div()
                 .id(("detail-loc", ix))
                 .flex()
                 .items_center()
@@ -722,8 +820,9 @@ impl Conversation {
                 .px(px(8.))
                 .py(px(6.))
                 .rounded(px(8.))
-                .cursor_pointer()
-                .hover(|d| d.bg(colors.sidebar_hover))
+                .when(url.is_some(), |d| {
+                    d.cursor_pointer().hover(|d| d.bg(colors.sidebar_hover))
+                })
                 .child(
                     div()
                         .size(px(SMALL_AVATAR))
@@ -742,33 +841,65 @@ impl Conversation {
                         .flex()
                         .flex_col()
                         .child(div().text_size(m.body()).truncate().child(title))
-                        .when_some(meta, |d, meta| {
+                        .when_some(loc.meta, |d, meta| {
                             d.child(
                                 div()
                                     .flex()
                                     .items_center()
                                     .gap(px(4.))
                                     .text_size(m.caption())
-                                    .text_color(if live {
+                                    .text_color(if loc.stale {
+                                        colors.error
+                                    } else if loc.live {
                                         colors.sms
                                     } else {
                                         colors.text_secondary
                                     })
-                                    .when(live, |d| {
+                                    .when(loc.live, |d| {
                                         d.child(div().size(px(6.)).rounded_full().bg(colors.sms))
                                     })
                                     .child(meta),
                             )
                         }),
                 )
-                .child(
-                    div()
-                        .flex_none()
-                        .text_size(m.caption())
-                        .text_color(colors.accent)
-                        .child("Maps"),
-                )
-                .on_click(move |_, _, cx| cx.open_url(&url))
+                .when_some(url.clone(), |d, url| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .text_size(m.caption())
+                            .text_color(colors.accent)
+                            .child("Maps"),
+                    )
+                    .on_click(move |_, _, cx| cx.open_url(&url))
+                });
+
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(row)
+                .when_some(loc.shot, |d, image| {
+                    let click_url = url.clone();
+                    d.child(
+                        div()
+                            .id(("detail-loc-shot", ix))
+                            .mx(px(8.))
+                            .rounded(px(8.))
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(colors.separator)
+                            .when(click_url.is_some(), |d| d.cursor_pointer())
+                            .child(
+                                img(image)
+                                    .w_full()
+                                    .h(px(150.))
+                                    .object_fit(ObjectFit::Cover),
+                            )
+                            .when_some(click_url, |d, url| {
+                                d.on_click(move |_, _, cx| cx.open_url(&url))
+                            }),
+                    )
+                })
         };
 
         let panel = div()
@@ -815,7 +946,7 @@ impl Conversation {
                     ),
             )
             .when(show_location_section, |d| {
-                let refreshing = findmy_state.refreshing_friends;
+                let refreshing = findmy_state.refreshing_friends || findmy_state.refreshing_bridge;
                 d.child(div().h(px(1.)).mb(px(6.)).bg(colors.separator))
                     .child(
                         div()
@@ -831,7 +962,7 @@ impl Conversation {
                                     .text_color(colors.text_secondary)
                                     .child("LOCATION"),
                             )
-                            .when(private_api, |d| {
+                            .when(can_refresh_location, |d| {
                                 d.child(
                                     div()
                                         .id("details-refresh-location")
@@ -855,11 +986,12 @@ impl Conversation {
                                 )
                             }),
                     )
-                    .children(shared_locations.into_iter().enumerate().map(
-                        |(ix, (who, place, live, locating, updated, coords))| {
-                            location_row(ix, who, place, live, locating, updated, coords)
-                        },
-                    ))
+                    .children(
+                        shared_locations
+                            .into_iter()
+                            .enumerate()
+                            .map(|(ix, loc)| location_row(ix, loc)),
+                    )
                     .child(div().h(px(6.)))
             })
             .child(div().h(px(1.)).mb(px(6.)).bg(colors.separator))
@@ -920,17 +1052,41 @@ impl Conversation {
         } else {
             Avatar::new(faces.into_iter().next().unwrap_or(Face::Glyph), px(30.))
         };
+        let header_location: Option<String> = self.chat.as_ref().and_then(|chat| {
+            if chat.is_group() {
+                return None;
+            }
+            let addr = chat.participants.first()?;
+            let session = self.session.read(cx);
+            if let Some(p) = session
+                .findmy
+                .bridge_person_for_name(&self.names.full(addr), &self.names.short(addr))
+            {
+                let place = p.place()?;
+                return Some(match p.age_text.as_deref() {
+                    Some(age) if !p.lost => format!("{place} · {age}"),
+                    _ => place.to_owned(),
+                });
+            }
+            let friend = session.findmy.friend_for(addr, session.region)?;
+            friend.display_location()
+        });
+        let header_height = if header_location.is_some() {
+            px(74.)
+        } else {
+            px(64.)
+        };
         window_controls::title_bar(
             div()
                 .id("conversation-title")
                 .relative()
-                .h(px(64.))
+                .h(header_height)
                 .flex_none()
                 .flex()
                 .flex_col()
                 .items_center()
                 .justify_center()
-                .gap(px(3.))
+                .gap(px(2.))
                 .border_b_1()
                 .border_color(colors.separator),
         )
@@ -940,7 +1096,7 @@ impl Conversation {
                 .flex()
                 .flex_col()
                 .items_center()
-                .gap(px(3.))
+                .gap(px(2.))
                 .px(px(8.))
                 .rounded(px(8.))
                 .cursor_pointer()
@@ -955,6 +1111,16 @@ impl Conversation {
                         .child(title)
                         .child(icon(Icon::ChevronDown, px(9.)).text_color(colors.text_secondary)),
                 )
+                .when_some(header_location, |d, loc| {
+                    d.child(
+                        div()
+                            .max_w(px(280.))
+                            .truncate()
+                            .text_size(px(10.5 * m.scale))
+                            .text_color(colors.text_secondary)
+                            .child(loc),
+                    )
+                })
                 .on_click(cx.listener(|this, _, window, cx| this.toggle_details(window, cx))),
         ))
         .when_some(self.chat.as_ref().filter(|_| self.details), |d, chat| {
@@ -1133,7 +1299,7 @@ fn bubble(b: &Item_, rcx: &RenderCx, bottom: Pixels, cx: &mut App) -> AnyElement
         body = body.child(link_card(link, rcx, cx));
     }
     if let Some(app) = &b.app {
-        body = body.child(app_card(app, cx));
+        body = body.child(app_card(app, &b.row.guid, cx));
     }
     if let Some(text) = &b.text {
         // Selected text shows through a bubble's own color: white on
@@ -1787,8 +1953,9 @@ fn link_card(link: &Link, rcx: &RenderCx, cx: &App) -> AnyElement {
 }
 
 /// A message from an iMessage app. Apple Cash is a black card with the
-/// amount, as on the iPhone; other apps show their name and caption.
-fn app_card(app: &AppMessage, cx: &App) -> AnyElement {
+/// amount, as on the iPhone; Find My location shares open the starting
+/// pin in Maps; other apps show their name and caption.
+fn app_card(app: &AppMessage, guid: &str, cx: &App) -> AnyElement {
     let colors = *cx.colors();
     let metrics = cx.theme().metrics();
     let radius = metrics.bubble_radius();
@@ -1801,6 +1968,74 @@ fn app_card(app: &AppMessage, cx: &App) -> AnyElement {
         .flex_col()
         .gap(px(2.));
     match &app.kind {
+        AppKind::LocationShare {
+            label,
+            duration,
+            coords,
+        } => {
+            let url = coords.map(|(lat, lng)| findmy::maps_url(lat, lng));
+            let detail = match (duration.as_deref(), coords) {
+                (Some(d), Some(_)) => format!("{d} · Initial pin"),
+                (Some(d), None) => d.to_owned(),
+                (None, Some((lat, lng))) => format!("{lat:.4}, {lng:.4}"),
+                (None, None) => app.app.clone(),
+            };
+            div()
+                .id(SharedString::from(format!("app-loc-{guid}")))
+                .w(px(250.))
+                .px(px(12.))
+                .py(px(10.))
+                .rounded(radius)
+                .bg(colors.received)
+                .when(url.is_some(), |d| d.cursor_pointer())
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .size(px(32.))
+                        .flex_none()
+                        .rounded_full()
+                        .bg(colors.window)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon(Icon::Location, px(16.)).text_color(colors.accent)),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.))
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(metrics.message_text())
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(colors.on_received)
+                                .child(label.clone()),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(metrics.caption())
+                                .text_color(colors.text_secondary)
+                                .child(detail),
+                        )
+                        .when(url.is_some(), |d| {
+                            d.child(
+                                div()
+                                    .text_size(metrics.caption())
+                                    .text_color(colors.accent)
+                                    .child("Open initial location in Maps"),
+                            )
+                        }),
+                )
+                .when_some(url, |d, url| d.on_click(move |_, _, cx| cx.open_url(&url)))
+                .into_any_element()
+        }
         AppKind::Payment { amount, label } => {
             let white = gpui_kit::white();
             let (big, small) = match (amount, label) {

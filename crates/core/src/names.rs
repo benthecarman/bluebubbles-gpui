@@ -219,6 +219,24 @@ impl Names {
             (3, 0) => format!("{actor} left the conversation"),
             (3, 1) => format!("{actor} changed the group photo"),
             (3, 2) => format!("{actor} removed the group photo"),
+            (4, _) => {
+                let verb = if m.share_status == Some(1) {
+                    "stopped"
+                } else {
+                    "started"
+                };
+                match m.share_direction {
+                    Some(0) => match m.other_address.as_deref() {
+                        Some(a) => {
+                            format!("You {verb} sharing your location with {}", self.full(a))
+                        }
+                        None => format!("You {verb} sharing your location"),
+                    },
+                    Some(1) => format!("{actor} {verb} sharing location"),
+                    _ if m.is_from_me => format!("You {verb} sharing your location"),
+                    _ => format!("{actor} {verb} sharing location"),
+                }
+            }
             (0, _) => return None,
             _ => return None,
         })
@@ -346,5 +364,28 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(names.preview(&event), "You named the conversation “Trip”");
+
+        let started_out = MessageRow {
+            item_type: 4,
+            share_status: Some(0),
+            share_direction: Some(0),
+            ..Default::default()
+        };
+        assert_eq!(
+            names.group_event(&started_out).as_deref(),
+            Some("You started sharing your location")
+        );
+
+        let stopped_in = MessageRow {
+            item_type: 4,
+            sender: Some("+15551234567".into()),
+            share_status: Some(1),
+            share_direction: Some(1),
+            ..Default::default()
+        };
+        assert_eq!(
+            names.group_event(&stopped_in).as_deref(),
+            Some("(555) 123-4567 stopped sharing location")
+        );
     }
 }

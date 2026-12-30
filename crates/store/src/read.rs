@@ -94,6 +94,8 @@ pub struct MessageRow {
     pub delivered_quietly: bool,
     pub did_notify_recipient: bool,
     pub is_audio: bool,
+    pub share_status: Option<i64>,
+    pub share_direction: Option<i64>,
     pub send_state: i64,
     pub send_error: Option<String>,
     pub attachments: Vec<AttachmentRow>,
@@ -160,7 +162,7 @@ const MESSAGE_COLUMNS: &str = "m.id, m.guid, m.temp_guid, m.chat_id, m.server_ro
     m.balloon_bundle_id, m.associated_guid, m.associated_type, m.associated_part,
     m.thread_originator_guid, m.thread_originator_part, m.effect, m.attributed_body,
     m.summary_info, m.payload_data, m.part_count, m.delivered_quietly, m.did_notify_recipient,
-    m.is_audio, m.send_state, m.send_error";
+    m.is_audio, m.share_status, m.share_direction, m.send_state, m.send_error";
 
 fn parse_json(raw: Option<String>) -> Option<Value> {
     raw.and_then(|s| serde_json::from_str(&s).ok())
@@ -204,8 +206,10 @@ fn message_row(r: &Row) -> rusqlite::Result<MessageRow> {
         delivered_quietly: r.get::<_, Option<bool>>(33)?.unwrap_or(false),
         did_notify_recipient: r.get::<_, Option<bool>>(34)?.unwrap_or(false),
         is_audio: r.get::<_, Option<bool>>(35)?.unwrap_or(false),
-        send_state: r.get(36)?,
-        send_error: r.get(37)?,
+        share_status: r.get(36)?,
+        share_direction: r.get(37)?,
+        send_state: r.get(38)?,
+        send_error: r.get(39)?,
         attachments: Vec::new(),
     })
 }

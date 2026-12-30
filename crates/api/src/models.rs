@@ -157,6 +157,10 @@ pub struct Message {
     pub did_notify_recipient: Option<bool>,
     #[serde(deserialize_with = "lenient_bool")]
     pub is_audio_message: Option<bool>,
+    #[serde(deserialize_with = "lenient_i64")]
+    pub share_status: Option<i64>,
+    #[serde(deserialize_with = "lenient_i64")]
+    pub share_direction: Option<i64>,
     #[serde(deserialize_with = "null_as_default")]
     pub chats: Vec<Chat>,
 }
