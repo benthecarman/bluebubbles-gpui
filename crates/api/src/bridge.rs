@@ -61,13 +61,23 @@ impl BridgePerson {
             .filter(|s| !s.is_empty())
     }
 
-    /// Raw street/city address for opening in Maps (avoids searching `"Home"`).
+    /// Raw street/city address for opening in Maps (avoids searching bare
+    /// generic labels like `"Home"` or `"Work"`, which Google Maps resolves to
+    /// the viewer's own saved address).
     pub fn maps_query(&self) -> Option<&str> {
-        self.location
+        let q = self
+            .location
             .as_deref()
             .or(self.display_location.as_deref())
             .map(str::trim)
-            .filter(|s| !s.is_empty())
+            .filter(|s| !s.is_empty())?;
+        if matches!(
+            q.to_ascii_lowercase().as_str(),
+            "home" | "work" | "school" | "gym"
+        ) {
+            return None;
+        }
+        Some(q)
     }
 
     /// Whether Find My reported a fresh live fix on the latest poll.
@@ -245,5 +255,13 @@ mod tests {
         assert_eq!(p.place(), Some("Home"));
         assert_eq!(p.maps_query(), Some("123 Main St, Austin"));
         assert!(p.is_live());
+
+        let generic_only = BridgePerson {
+            name: "Jane Doe".into(),
+            location: Some("Home".into()),
+            display_location: Some("Home".into()),
+            ..Default::default()
+        };
+        assert_eq!(generic_only.maps_query(), None);
     }
 }
