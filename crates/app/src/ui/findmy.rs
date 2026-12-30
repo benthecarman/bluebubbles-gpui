@@ -824,25 +824,26 @@ impl Render for FindMy {
                                     .child(
                                         div()
                                             .id("refresh-findmy")
-                                            .px(px(10.))
-                                            .py(px(4.))
-                                            .rounded(px(7.))
-                                            .bg(colors.field)
-                                            .border_1()
-                                            .border_color(colors.field_border)
-                                            .text_size(m.small())
+                                            .size(px(24.))
+                                            .rounded_full()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .bg(colors.text.opacity(0.08))
                                             .when(can_refresh, |d| {
                                                 d.cursor_pointer()
-                                                    .hover(|s| s.bg(colors.sidebar_hover))
+                                                    .hover(|s| s.bg(colors.text.opacity(0.15)))
                                             })
-                                            .when(!can_refresh, |d| {
-                                                d.opacity(0.55).text_color(colors.text_secondary)
-                                            })
-                                            .child(if refreshing {
-                                                "Refreshing…"
-                                            } else {
-                                                "Refresh"
-                                            })
+                                            .when(!can_refresh, |d| d.opacity(0.4))
+                                            .child(
+                                                icon(Icon::Refresh, px(13.5)).text_color(
+                                                    if refreshing {
+                                                        colors.accent
+                                                    } else {
+                                                        colors.text_secondary
+                                                    },
+                                                ),
+                                            )
                                             .when(can_refresh, |d| {
                                                 d.on_click(cx.listener(|this, _, _, cx| {
                                                     this.refresh(cx)

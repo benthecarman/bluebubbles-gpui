@@ -51,6 +51,7 @@ icons! {
     Document => "document",
     Photo => "photo",
     Location => "location",
+    Refresh => "refresh",
     Offline => "wifi-off",
     More => "ellipsis-circle",
 }

@@ -966,23 +966,31 @@ impl Conversation {
                                 d.child(
                                     div()
                                         .id("details-refresh-location")
-                                        .text_size(m.caption())
-                                        .text_color(if refreshing {
-                                            colors.text_tertiary
-                                        } else {
-                                            colors.accent
-                                        })
+                                        .size(px(22.))
+                                        .rounded_full()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
                                         .when(!refreshing, |d| {
-                                            d.cursor_pointer().on_click(cx.listener(
-                                                |this, _, _, cx| {
+                                            d.cursor_pointer()
+                                                .hover(|s| s.bg(colors.sidebar_hover))
+                                                .on_click(cx.listener(|this, _, _, cx| {
                                                     this.session
                                                         .read(cx)
                                                         .engine
                                                         .refresh_findmy_friends();
-                                                },
-                                            ))
+                                                }))
                                         })
-                                        .child(if refreshing { "Refreshing…" } else { "Refresh" }),
+                                        .when(refreshing, |d| d.opacity(0.45))
+                                        .child(
+                                            icon(Icon::Refresh, px(13.)).text_color(
+                                                if refreshing {
+                                                    colors.accent
+                                                } else {
+                                                    colors.text_secondary
+                                                },
+                                            ),
+                                        ),
                                 )
                             }),
                     )

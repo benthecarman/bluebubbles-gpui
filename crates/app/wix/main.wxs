@@ -27,11 +27,11 @@
              SummaryCodepage="1252" />
 
     <!-- Builds keep the version number, so the same version upgrades
-         too; an older one is refused. The old one is removed after the
-         new one is in, which keeps the files in place (the components
-         keep their ids). -->
+         too; an older one is refused. Removing the old product before
+         installing ensures Windows Installer always replaces BlueBubbles.exe
+         instead of skipping it when FileVersion (0.1.0.0) is unchanged. -->
     <MajorUpgrade AllowSameVersionUpgrades="yes"
-                  Schedule="afterInstallExecute"
+                  Schedule="afterInstallInitialize"
                   DowngradeErrorMessage="A newer version of BlueBubbles is already installed." />
 
     <Media Id="1" Cabinet="BlueBubbles.cab" EmbedCab="yes" />
@@ -87,7 +87,7 @@
                            TerminateProcess="0"
                            RebootPrompt="no" />
     <InstallExecuteSequence>
-      <Custom Action="WixCloseApplications" After="InstallInitialize" />
+      <Custom Action="WixCloseApplications" Before="RemoveExistingProducts" />
     </InstallExecuteSequence>
 
     <Feature Id="Main" Title="BlueBubbles" Level="1">
