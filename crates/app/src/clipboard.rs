@@ -90,11 +90,11 @@ fn dib_bytes(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
 
 #[cfg(windows)]
 fn write_image_windows(image: &PreparedImage) -> windows::core::Result<()> {
-    use windows::Win32::Foundation::{HANDLE, HGLOBAL};
+    use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
     use windows::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
     };
-    use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalFree, GlobalLock, GlobalUnlock};
+    use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
     use windows::core::w;
 
     const CF_DIB: u32 = 8;
